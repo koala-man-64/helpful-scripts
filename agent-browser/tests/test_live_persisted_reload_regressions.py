@@ -128,7 +128,7 @@ def test_native_post_is_not_replayed_and_post_redirect_get_remains_verifiable(cl
     )
     assert saved["pending"] is False
     assert saved["executed"] is True
-    assert saved["navigated"] is True and saved["refs_valid"] is True
+    assert saved["navigated"] is True and saved.get("refs_valid", True) is True
     assert all(item["passed"] for item in saved["expectations"])
     with server.lock:
         assert server.redirect_posts == 1

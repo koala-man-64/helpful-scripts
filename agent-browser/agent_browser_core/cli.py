@@ -60,7 +60,7 @@ def _demangle_msys(argv: list[str]) -> list[str]:
 
 
 def _check_timeout(value: float, name: str = "--timeout", *, wait: bool = False) -> float:
-    """The one timeout rule for CLI flags and MCP tool arguments: finite, 0 to MAX_TIMEOUT, and wait at most WAIT_CAP."""
+    """Timeout rule: finite, 0 to MAX_TIMEOUT, and wait at most WAIT_CAP."""
     if wait and value > core_common.WAIT_CAP:
         raise core_common._tag(ValueError(f"{name} for wait is capped at {core_common.WAIT_CAP:g} seconds."), core_common.ERR_VALIDATION, hint=core_common._hint("wait_cap"))
     if not math.isfinite(value) or value < 0 or value > core_common.MAX_TIMEOUT:
@@ -143,8 +143,12 @@ def _remote(args: argparse.Namespace, verb: str, cmd: str, payload: dict[str, An
         payload["trace"] = True
     if getattr(args, "committing", False):
         payload["operation"], cmd = cmd, "commit"
+    if getattr(args, "snapshot", False) and getattr(args, "no_snapshot", False):
+        raise core_common._tag(ValueError("Cannot combine --snapshot with --no-snapshot."), core_common.ERR_USAGE)
     if getattr(args, "snapshot", False):
         payload["snapshot"] = True
+    if getattr(args, "no_snapshot", False):
+        payload["no_snapshot"] = True
     if session_snapshot is None:
         _paths, session = _session_for(args, verb, autostart=autostart)
     else:
@@ -204,6 +208,7 @@ def _add_goto_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--wait", choices=("load", "domcontentloaded"), default="load")
     p.add_argument("--new-tab", action="store_true")
     p.add_argument("--discard-changes", action="store_true", help="leave a page that has unsaved edits")
+    p.add_argument("--find", metavar="TEXT", default=None, help="filter the returned snapshot to lines containing TEXT")
 
 
 def _cmd_goto(args: argparse.Namespace) -> Any:
@@ -212,11 +217,17 @@ def _cmd_goto(args: argparse.Namespace) -> Any:
     profile = core_session._resolve_profile(args.profile)
     paths = core_common._paths(profile)
     url = core_common._check_url(args.url, paths, policy.profile_config(core_common._load_config(), profile))
-    return _remote(args, "goto", "goto", {"url": url, "wait": args.wait, "new_tab": bool(args.new_tab), "discard_changes": bool(args.discard_changes)}, core_common.GOTO_TIMEOUT, autostart=True)
+    payload: dict[str, Any] = {"url": url, "wait": args.wait, "new_tab": bool(args.new_tab), "discard_changes": bool(args.discard_changes)}
+    if getattr(args, "find", None) is not None:
+        payload["find"] = args.find
+    return _remote(args, "goto", "goto", payload, core_common.GOTO_TIMEOUT, autostart=True)
 
 
 def _cmd_snapshot(args: argparse.Namespace) -> Any:
-    return _remote(args, "snapshot", "snapshot", {"full": bool(args.full), "find": args.find, "ref": args.ref})
+    return _remote(args, "snapshot", "snapshot", {
+        "full": bool(args.full), "find": args.find, "ref": args.ref,
+        "exclude_chrome": bool(args.exclude_chrome), "viewport": bool(args.viewport),
+    })
 
 
 def _add_dialog_flags(p: argparse.ArgumentParser) -> None:
@@ -312,15 +323,23 @@ def _cmd_wait(args: argparse.Namespace) -> Any:
                "text_gone": args.text_gone, "signed_in": args.signed_in, "seconds": args.seconds}
     if not any(v not in (None, "", 0) for v in payload.values()):
         raise core_common._tag(ValueError("wait needs a condition."), core_common.ERR_USAGE, hint=core_common._hint("no_wait_condition"))
+    if getattr(args, "find", None) is not None:
+        payload["find"] = args.find
     return _remote(args, "wait", "wait", payload, timeout)
 
 
 def _cmd_back(args: argparse.Namespace) -> Any:
-    return _remote(args, "back", "back", {"discard_changes": bool(args.discard_changes)}, core_common.GOTO_TIMEOUT)
+    payload: dict[str, Any] = {"discard_changes": bool(args.discard_changes)}
+    if getattr(args, "find", None) is not None:
+        payload["find"] = args.find
+    return _remote(args, "back", "back", payload, core_common.GOTO_TIMEOUT)
 
 
 def _cmd_reload(args: argparse.Namespace) -> Any:
-    return _remote(args, "reload", "reload", {"discard_changes": bool(args.discard_changes)}, core_common.GOTO_TIMEOUT)
+    payload: dict[str, Any] = {"discard_changes": bool(args.discard_changes)}
+    if getattr(args, "find", None) is not None:
+        payload["find"] = args.find
+    return _remote(args, "reload", "reload", payload, core_common.GOTO_TIMEOUT)
 
 
 def _cmd_tabs(args: argparse.Namespace) -> Any:
@@ -337,7 +356,10 @@ def _cmd_tab(args: argparse.Namespace) -> Any:
         if idx_spec != tab_spec:
             raise core_common._tag(ValueError("Conflicting tab targets given as positional argument and --tab."), core_common.ERR_USAGE)
     target = core_common._parse_tab_spec(raw, getattr(args, "profile", None) or core_common.DEFAULT_PROFILE)
-    return _remote(args, "tab", "tab", {"index": target, "close": bool(args.close), "discard_changes": bool(args.discard_changes)})
+    payload: dict[str, Any] = {"index": target, "close": bool(args.close), "discard_changes": bool(args.discard_changes)}
+    if getattr(args, "find", None) is not None:
+        payload["find"] = args.find
+    return _remote(args, "tab", "tab", payload)
 
 
 def _cmd_upload(args: argparse.Namespace) -> Any:
@@ -502,8 +524,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", metavar="NAME", default=None, help="browser profile (cookies persist per profile; default: 'default')")
     parser.add_argument("--tab", metavar="TAB", default=None, help="target a specific tab by id (t1, t2) or 1-based index without switching the active tab")
     parser.add_argument("--timeout", type=float, metavar="SECONDS", default=None, help=_TIMEOUT_HELP)
-    parser.add_argument("--max-bytes", type=int, metavar="N", default=None, help="snapshot byte budget per response (default 16000)")
+    parser.add_argument("--max-bytes", type=int, metavar="N", default=None, help="snapshot byte budget per response (default 8000)")
     parser.add_argument("--snapshot", action="store_true", default=False, help="return a full snapshot after an action instead of the compact change list")
+    parser.add_argument("--no-snapshot", action="store_true", default=False, help="return only page metadata without taking a snapshot")
     sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
@@ -512,6 +535,7 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument("--timeout", type=float, metavar="SECONDS", default=argparse.SUPPRESS, help=_TIMEOUT_HELP)
     common.add_argument("--max-bytes", type=int, metavar="N", default=argparse.SUPPRESS)
     common.add_argument("--snapshot", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--no-snapshot", action="store_true", default=argparse.SUPPRESS)
 
     def add(name: str, func: Callable[[argparse.Namespace], Any], help_text: str, **kw: Any) -> argparse.ArgumentParser:
         p = sub.add_parser(name, parents=[common], help=help_text, description=help_text, **kw)
@@ -524,7 +548,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--exe", help="explicit browser executable")
     p.add_argument("--headless", action="store_true", help="no window (tests; a human cannot sign in)")
     p.add_argument("--window-size", metavar="W,H")
-    p.add_argument("--max-chars", type=int, default=None, metavar="N", help="default character cap for text in this session (default 20000; 0 = unlimited)")
+    p.add_argument("--max-chars", type=int, default=None, metavar="N", help="default character cap for text in this session (default 8000; 0 = unlimited)")
     p = add("stop", _cmd_stop, "close the browser (cookies and sign-in stay on disk)")
     p.add_argument("--all", action="store_true", help="stop the whole profile: every session and the browser (this profile only; other profiles keep running)")
     p.add_argument("--force", action="store_true", help="kill without asking the daemon")
@@ -539,6 +563,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full", action="store_true", help="the raw accessibility tree")
     p.add_argument("--find", metavar="TEXT", help="only lines containing TEXT (plus their parents)")
     p.add_argument("--ref", metavar="REF", help="only the subtree under REF")
+    p.add_argument("--exclude-chrome", action="store_true", help="skip banner, navigation, and contentinfo landmarks")
+    p.add_argument("--viewport", action="store_true", help="only elements intersecting the current viewport")
     p = add("click", _cmd_click, "click a ref")
     p.add_argument("target")
     p.add_argument("--double", action="store_true")
@@ -598,15 +624,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--text-gone", metavar="TEXT", help="text that no frame shows any more")
     p.add_argument("--signed-in", metavar="HOST", help="page is on HOST, not a sign-in page, no password field")
     p.add_argument("--seconds", type=float, metavar="N")
+    p.add_argument("--find", metavar="TEXT", default=None, help="filter the returned snapshot to lines containing TEXT")
     p = add("back", _cmd_back, "browser back")
     p.add_argument("--discard-changes", action="store_true", help="leave a page that has unsaved edits")
+    p.add_argument("--find", metavar="TEXT", default=None, help="filter the returned snapshot to lines containing TEXT")
     p = add("reload", _cmd_reload, "reload the page")
     p.add_argument("--discard-changes", action="store_true", help="reload even if the page has unsaved edits")
+    p.add_argument("--find", metavar="TEXT", default=None, help="filter the returned snapshot to lines containing TEXT")
     add("tabs", _cmd_tabs, "list open tabs")
     p = add("tab", _cmd_tab, "switch to (or close) a tab by index or id (t1, t2)")
     p.add_argument("index", nargs="?", default=None)
     p.add_argument("--close", action="store_true")
     p.add_argument("--discard-changes", action="store_true", help="close even if the tab has unsaved edits")
+    p.add_argument("--find", metavar="TEXT", default=None, help="filter the returned snapshot to lines containing TEXT")
     p = add("upload", _cmd_upload, "attach local file(s) to a file input or a button that opens a chooser")
     p.add_argument("target")
     p.add_argument("files", nargs="+")
@@ -638,7 +668,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _error_payload(exc: BaseException) -> dict[str, Any]:
-    """The one error object: CLI stderr and MCP replies both carry it."""
+    """Structured error object emitted on CLI stderr."""
     default_class = core_common.ERR_VALIDATION if isinstance(exc, ValueError) else core_common.ERR_DAEMON
     payload: dict[str, Any] = {"error": {"class": getattr(exc, "error_class", default_class), "http_status": None,
                                          "message": str(exc), "hint": getattr(exc, "hint", None)}}
@@ -690,7 +720,7 @@ def _print_result(result: Any, profile: str | None, session_id: str | None) -> i
     """Print a success reply. Not preserving it and not writing it are different errors; both keep the receipt."""
     result = _merge_notes(result if isinstance(result, dict) else {"result": result}, core_common._ARGV_NOTES)
     try:
-        # CLI text follows its configured character cap; MCP always enforces its byte budget.
+        # CLI text follows its configured character cap (`--max-chars`).
         line = _json_line(result, profile, session_id, allow_oversized_text=True)
     except Exception as exc:  # noqa: BLE001 - the command already ran
         _emit_payload(core_common._storage_error(result, exc, profile), profile)

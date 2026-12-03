@@ -43,23 +43,7 @@ Copy-Item -Recurse -Force .\agent-browser\skill\* "$HOME\.claude\skills\agent-br
 `python agent_browser.py <verb>` works identically without the console script.
 
 `python -m agent_browser` also works. The interfaces are private to helpful-scripts.
-For stdio MCP install `agent-browser[mcp]` (`mcp>=1.29,<2`), then run `agent-browser-mcp`
-or `python -m agent_browser_core.mcp_server`. The MCP tools use the same profile and navigation rules as the CLI.
-`browser_commit` and `browser_eval` are distinct caller approval targets, and file transfer is
-`browser_upload`, a tool of its own, so a caller's rules can single it out too.
-A tool error carries the same `error` object as CLI stderr; its hint names the equivalent
-CLI command. Bad arguments and unknown tools are `validation`.
-Tool arguments become the CLI's daemon payload: every page tool takes `tab` (`t2` or `2`),
-`browser_action` takes the `tab` operation's `index` the same way, `browser_wait` takes `ref`,
-`selector`, `gone` and `text_gone`, `browser_snapshot` `ref`, `browser_eval` `reason`, `ref` and `frame`, `browser_read`
-`max_chars`, and `browser_goto` `wait` and `new_tab`. `timeout` follows the CLI rule (0-86400
-seconds; `browser_wait` at most 100). Only `browser_commit` (`accept_dialog`, `dialog_text`, `discard_changes`)
-accepts a dialog or discards unsaved edits; a stop that discards them is its operation `stop`, which takes only
-`discard_changes`. MCP rules match tool names only, so `claude-permissions.json` asks before every `browser_commit` but not
-before `browser_stop`, which keeps tabs with unsaved edits (`unsaved_changes`). Snapshots default to a 4,500-byte budget so a page read
-fits one 7,000-byte tool reply; narrow with `find` or `ref` instead of paging.
-Use one explicit MCP `session_id` throughout the task. Installing repository templates
-is a separate step; editing them does not update an already-installed caller policy.
+Installing repository templates is a separate step; editing them does not update an already-installed caller policy.
 
 ### Update an existing installation after a merge
 
@@ -68,40 +52,43 @@ Python interpreter to run `python -m pip show agent-browser` and check the insta
 
 - **Editable install.** If pip lists an `Editable project location`, update that checkout
   to the merged commit. New CLI invocations pick up the source changes. Rerun the
-  editable install with the same extras if the dependencies or entry points changed.
+  editable install if the dependencies or entry points changed.
 - **Wheel or other regular install.** Reinstall from the merged source, even when the
   package version is unchanged. For a per-user install, run this from the root of a
   clean `helpful-scripts` checkout at the merged commit. Use `--no-deps` when the
-  installed Playwright and optional MCP versions already satisfy `agent-browser/pyproject.toml`.
+  installed Playwright version already satisfies `agent-browser/pyproject.toml`.
 
   ```powershell
   python -m pip install --user --force-reinstall --no-deps ./agent-browser
   ```
 
   If requirements changed, run `python -m pip install --user ./agent-browser` first
-  (use `"./agent-browser[mcp]"` for MCP) to resolve them. In a virtual environment,
+  to resolve them. In a virtual environment,
   use that environment's Python and omit `--user`.
 
 Run `agent-browser doctor` to verify the installed command. A running daemon keeps
 its loaded code. Check `agent-browser status --profile NAME` for `stale_code: true`
-and restart that profile after its users have finished. Restart any long-running
-`agent-browser-mcp` process from its MCP client to load the updated package there too.
+and restart that profile after its users have finished.
 
 ## Commands
 
 Global flags, before or after the verb: `--profile NAME`, `--tab TAB` (target a specific tab by stable id `t1`, `t2` or 1-based index without switching the active tab), `--timeout SECONDS`, `--snapshot` (full snapshot after an
-action), `--max-bytes N`, `--session ID`, repeatable `--expect CHECK`, `--trace`, and `--version`.
+action), `--no-snapshot` (minimal status envelope without a snapshot or action diff; cannot combine with `--snapshot`), `--max-bytes N` (default `8000`), `--session ID`, repeatable `--expect CHECK`, `--trace`, and `--version`.
 `--expect` may appear before and after the verb (and around `commit`); every check from every place
 applies, in command-line order. `--timeout` takes 0-86400 seconds. Defaults: 15 for actions
 (`AGENT_BROWSER_TIMEOUT_SECONDS`), 30 for goto/back/reload, 45 for start (browser boot only; the
 `start --url` navigation keeps 30), 10 for stop, 60 for downloads and 60 for wait. Only wait is capped, at 100.
 
 The detailed [agent interface reference](skill/references/interfaces.md)
-covers exact role/name or label targets, UTF-8 text/JS file inputs, form JSON and MCP.
+covers exact role/name or label targets, UTF-8 text/JS file inputs, `batch`/`fill-form` JSON schemas, and the full error-class table.
 `fill-form --file fields.json` preflights every field, applies credential guards,
 supports fill/select/check/uncheck, never submits, and reports partial completion.
 All fields stay on the original tab even if an earlier field opens a popup;
 closing that tab stops the remaining field operations.
+`batch --file steps.json` validates all 1-25 steps upfront (`click`, `fill`, `type`, `press`, `select`,
+`check`, `uncheck`, `hover`, `scroll`, `wait`), enforces per-step credential, dialog and host guards,
+returns one final diff (or brief envelope with `--no-snapshot`), and reports `completed_steps` on error;
+any step with `"enter": true` requires a `commit` profile (use `commit batch`).
 `screenshot --annotate` uses temporary noninteractive ref labels removed in `finally`.
 `table [REF]` requires a unique table/grid and returns ordered columns/rendered rows
 with refs/cells (grid cells included). Without a REF it takes the page's one visible
@@ -119,8 +106,11 @@ cannot be confirmed by the deadline, the reply and any saved JSON export report
 or disabled Next ends extraction. Extraction is bound to the original tab
 and stops if it closes or leaves its original origin; a scripted redirect may already
 have navigated before it is detected.
-Limits are 1-100 pages (default 10) and 1-10000 rows (default 1000).
-A plain `table` read also observes the 1000-row default, byte limit, and command deadline.
+Limits are 1-100 pages (default 10), 1-10000 rows (paginated/export default 1000; plain inline
+`table` default 100, reporting `more_rows: true` when clipped), and `--max-cell-chars` (20-2000;
+default 250 inline, 2000 for `--export`). Inline `table` also supports `--offset N` (0-based row
+skip) and `--find TEXT` (case-insensitive substring match across cells).
+A plain `table` read also observes the byte limit and command deadline.
 If one cuts the read short, the response includes `truncated: true` and `stop_reason`.
 Repeat `--key` for a composite row identity. Pagination deduplicates identical rows when no key is supplied.
 Repeat `--column` for exact column headers in the requested output order.
@@ -134,9 +124,6 @@ targets must survive navigation: refs are only for single-page reads.
 directory, returns `export_file`, and uses the profile evidence quota and journal cleanup.
 CSV prefixes formula-like cells and headers with an apostrophe for spreadsheet safety;
 JSON preserves the extracted strings.
-MCP exposes these as `browser_read(operation="table", next=..., max_pages=...,
-max_rows=..., columns=[...], keys=[...], export_format="csv")`; `next` also accepts
-a semantic target such as `{"role":"button","name":"Next"}`.
 
 `check URL` uses a
 temporary 390x844 loopback diagnostics page and preserves the working tab; `check REF`
@@ -153,15 +140,18 @@ example a `localhost` frame on a `127.0.0.1` page).
 
 `api URL` uses the current tab's exact origin and browser cookies. Writes require
 `commit api URL --method POST --json-file payload.json`, which sends `Accept` and
-`Content-Type: application/json`. MCP `browser_commit` with `body_file` sends the same
-headers; `content_type` (only with `body_file`) replaces the type. No redirects or retries;
-profile host policy is checked before dispatch. Response headers named like credentials
+`Content-Type: application/json`. No redirects or retries;
+profile host policy is checked before dispatch. Inline CLI replies omit response
+headers unless `--include-headers` is passed (saved-response calls from the Python
+bridge always retain them). When included, response headers named like credentials
 (cookie, `auth`, token, session, `g_ck`, secret, CSRF/XSRF, password, credential, or
 ending in `key`, such as `X-API-Key`) and the redirect pair `Location`/`Refresh` are
 omitted. The rest come back single-line, without invisible characters, and with their
 URLs redacted, including `Content-Location` and `Link` targets. The body comes back
 inline (JSON, else UTF-8 text with undecodable bytes replaced) and scrubbed, and the
-returned header names and values go through the same scrub. Invisible characters are stripped, and
+returned header names and values go through the same scrub. `--fields a,b.c` and
+`--max-items N` project JSON arrays/objects strictly *after* the full body is scrubbed
+(never before, so a withheld body stays withheld even when `--fields` excludes the secret key). Invisible characters are stripped, and
 this session's tokens become `***`. Those are the page's `g_ck` (read from its same-origin
 frames) and the cookie values for the request and page URLs, wherever they occur (in
 strings, keys, headers, and JSON numbers read as digits), plus, as a backstop for
@@ -219,22 +209,22 @@ qualification requires a separately authorized test record.
 | `start [--url U] [--browser msedge\|chrome] [--exe P] [--headless] [--window-size W,H] [--max-chars N]` | Open the window for a profile. Idempotent: never a second window. |
 | `stop [--all] [--force] [--discard-changes]` | Release only this session. A tab with unsaved edits stays open and keeps the session (`unsaved_changes`; the other tabs still close) unless `--discard-changes`. When every other session that used the browser has stopped too (tabs a human opened by hand don't count), this stop also closes the window and ends the daemon (`stopping: true`). all/force explicitly affect the shared profile and close every tab without asking, so `--discard-changes` with them is a usage error. A stop that ends the daemon checks what it claims: the daemon, its driver and its browser are ended through the kernel (`taskkill` and the CIM query, which need WMI, are only fallbacks), and if the daemon or a browser holding the profile is still running afterwards, or the daemon is still starting and cannot be named yet, the stop fails with `profile_in_use` and `details.still_running` (the pids) instead of reporting `stopped: true`. The session record stays until a stop has seen that nothing holds the profile, so the same command, or the next `start`, finds a leftover again. `killed_pids` lists only processes that are gone. When the process list could not be read, the result carries a `note` saying a leftover browser was not looked for. This profile only: other profiles keep running. Cookies stay. |
 | `status [--all]` | Running, pid, tabs, uptime, `stale_code`; `--all` lists every profile, and so does a plain `status` (no `--profile`, no `AGENT_BROWSER_PROFILE`) while more than one profile runs. Exit 0 whether or not a browser runs; 2 for an invalid or reserved (`_doctor`) `--profile`; 1 when the profile path is too long for Chromium. |
-| `goto URL [--wait load\|domcontentloaded] [--new-tab] [--discard-changes]` | Navigate (starts the browser if needed) and return the page. |
+| `goto URL [--wait load\|domcontentloaded] [--new-tab] [--find TEXT] [--discard-changes]` | Navigate (starts the browser if needed) and return the page (or a brief envelope with `--no-snapshot`). |
 | `bookmark add NAME [URL] [--replace]` | Save the current tab, a tab selected with `--tab`, or an explicit URL. Use `--replace` to change an existing name's destination. |
 | `bookmark list` / `bookmark remove NAME` | List or remove bookmarks in the selected profile, including while the browser is closed. |
-| `bookmark open NAME [--new-tab]` | Open the saved page with the same tab targeting, host checks and unsaved-edit handling as `goto`. |
-| `snapshot [--full] [--find TEXT] [--ref REF]` | The page as refs. `--find` keeps matching lines plus parents; it never matches a masked value or a redacted link. |
+| `bookmark open NAME [--new-tab] [--find TEXT]` | Open the saved page with the same tab targeting, host checks and unsaved-edit handling as `goto`. |
+| `snapshot [--full] [--find TEXT] [--ref REF] [--exclude-chrome] [--viewport]` | The page as compact `@ref` lines. `--find` keeps matching lines plus parents (never matching a masked value or redacted link); `--exclude-chrome` drops `navigation`/`banner`/`contentinfo`; `--viewport` keeps elements in the current viewport. |
 | `click REF [--double] [--right]` | Click. Popups become the current tab. |
 | `fill REF TEXT [--enter]` | Replace a field's text. Refuses password and code fields. |
 | `type REF TEXT [--delay MS] [--append] [--enter]` | Type key by key (typeahead fields); clears first unless `--append`. |
 | `press KEY [REF]` | `Enter`, `Tab`, `Escape`, `Control+a`. Only those three on a secret field. |
 | `select REF VALUE...` | Pick options by label or value; a bad label fails at once with the options listed. |
 | `check REF` / `uncheck REF` / `hover REF` / `scroll [REF] [--down PX\|--up PX]` | Idempotent element actions. `check URL` is the loopback diagnostics page below. |
-| `text [REF] [--max-chars N]` | Readable text of the page (every frame) or of one element. |
+| `text [REF] [--max-chars N]` | Readable text of the page (every frame) or of one element (default `8000` chars). |
 | `value REF` | Current value of a field (masked on secret fields). |
 | `screenshot [REF] [--path F.png] [--full-page] [--annotate]` | PNG under the profile's `shots/` (or a path under the cwd); `--annotate` draws temporary ref labels. |
-| `wait [--url-contains S] [--text S] [--ref R] [--selector S] [--gone TARGET] [--text-gone S] [--signed-in HOST] [--seconds N] [--timeout S]` | Conditions AND-ed; cooperative polling; default 60 s, at most 100 s per call; inspect the receipt after timeout before deciding what to do next. `--gone` holds until nothing a ref or selector names is visible (a ref whose element or frame is no longer there is gone); `--text-gone` until no frame shows the text. A frame that cannot be read is not counted as absence, and a selector that cannot be parsed is `validation`. `gone_seen: false` in the reply means the target was never visible during the wait: it had gone before the wait began, or it never matched. Refused on a page outside `allowed_hosts`. |
-| `back` / `reload` / `tabs` / `tab TAB [--close]` | Navigation and tabs (`TAB` is a stable id `t1`, `t2` or 1-based index). Pass `--tab TAB` on any command to drive tabs in parallel without switching focus. Closing the last tab is refused. Closing the current tab makes the tab used before it current (for a popup, usually the page that opened it), and the reply's `note` says so. |
+| `wait [--url-contains S] [--text S] [--ref R] [--selector S] [--gone TARGET] [--text-gone S] [--signed-in HOST] [--seconds N] [--find TEXT] [--timeout S]` | Conditions AND-ed; cooperative polling; default 60 s, at most 100 s per call; inspect the receipt after timeout before deciding what to do next. `--gone` holds until nothing a ref or selector names is visible (a ref whose element or frame is no longer there is gone); `--text-gone` until no frame shows the text. A frame that cannot be read is not counted as absence, and a selector that cannot be parsed is `validation`. `gone_seen: false` in the reply means the target was never visible during the wait: it had gone before the wait began, or it never matched. Refused on a page outside `allowed_hosts`. |
+| `back [--find TEXT]` / `reload [--find TEXT]` / `tabs` / `tab TAB [--close] [--find TEXT]` | Navigation and tabs (`TAB` is a stable id `t1`, `t2` or 1-based index). Pass `--tab TAB` on any command to drive tabs in parallel without switching focus. Closing the last tab is refused. Closing the current tab makes the tab used before it current (for a popup, usually the page that opened it), and the reply's `note` says so. |
 | `upload REF FILE...` / `downloads` | Attach local files; save and list files the page downloaded. |
 | `eval JS --reason TEXT [--ref REF] [--frame NAME]` | Run JavaScript. `--reason` is required: one line on why no other verb can do this. The receipt keeps the reason and never the script, and a caller approving the command reads it. Off when `config.json` says `"eval": false`. Refuses a credential field as `--ref`; the script itself, like page and `--frame` eval, can still reach any field. |
 | `needs-human [--signed-in HOST] [--reason TEXT]` | Focus/flash for human input; returns a durable handoff ID. The same reason and condition while that handoff is open return its ID without refocusing. Its receipt is final with status `needs_human`. |
@@ -244,17 +234,18 @@ qualification requires a separately authorized test record.
 | `state [--command ID] [--handoff ID [--resolve]] [--offset N]` | Session state, a receipt or a handoff; `--resolve` only as `commit state`. |
 | `journal [--command ID] [--handoff ID] [--offset N] [--sessions] [--clear [--include-unknown]]` | Receipts and handoffs; `--clear` only as `commit journal`. `--sessions` lists every session of the profile that holds receipts or handoffs, with its evidence size. |
 | `fill-form --file F.json` | Preflight, then fill/select/check/uncheck many fields; never submits. |
-| `table [REF]` | One rendered table or grid as columns and rows with refs. |
-| `api URL [--method M] [--json-file F] [--servicenow]` | Same-origin request with the tab's cookies; methods other than GET/HEAD only as `commit api`. `--servicenow` adds the page's session key (`X-UserToken`). |
+| `batch --file F.json` | Run 1-25 action/wait steps in one daemon call with a single final diff (or `--no-snapshot`); `enter: true` requires a `commit` profile. |
+| `table [REF] [--max-cell-chars N] [--offset N] [--find TEXT]` | One rendered table or grid as columns and rows with refs (default 100 inline rows, 250-char cells). |
+| `api URL [--method M] [--json-file F] [--servicenow] [--include-headers] [--fields F] [--max-items N]` | Same-origin request with the tab's cookies; methods other than GET/HEAD only as `commit api`. `--servicenow` adds the page's session key (`X-UserToken`). |
 | `run sn/add-work-note --number N (--text T \| --text-file F)` | Preview the built-in recipe; `commit run` executes it. |
-| `commit VERB ...` | Declare a commit: `click`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `upload`, `fill-form`, `api`, `run`, `journal` or `state`. |
+| `commit VERB ...` | Declare a commit: `click`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `upload`, `fill-form`, `batch`, `api`, `run`, `journal` or `state`. |
 
 `click`, `fill` and `type` take an exact `--role ROLE [--name NAME]` or `--label LABEL` target instead of a REF (zero
 or several matches are refused with candidate refs). `fill`/`type` and `run` read their text from `--text-file F`, and
 `eval` its script from `--js-file F`; those files follow the upload path rules below.
 
-Every action verb (`click`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `scroll`, `upload`, `eval`)
-and `fill-form` also takes `--accept-dialog`, `--dialog-text T` (a prompt answer, only with `--accept-dialog`) and
+Every action verb (`click`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `hover`, `scroll`, `upload`, `eval`),
+`fill-form` and `batch` also takes `--accept-dialog`, `--dialog-text T` (a prompt answer, only with `--accept-dialog`) and
 `--discard-changes`; `goto`, `back`, `reload` and `tab` take `--discard-changes`. The caller permission template asks
 before any command with either flag runs. Long flags must be spelled out: an abbreviation such as `--accept` is a
 usage error, so it cannot slip past those ask rules.
@@ -277,45 +268,46 @@ userinfo or credential values recognized by the URL redactor. Saving a selected 
 requires a daemon started with bookmark support.
 
 Bookmarks survive browser restarts and journal clearing. Purging the profile deletes
-its bookmarks. MCP exposes `browser_bookmark_add`, `browser_bookmark_list`,
-`browser_bookmark_open` and `browser_bookmark_remove`.
+its bookmarks.
 
 ### Reading a snapshot
 
 ```
-- link "ServiceNow Home" [ref=e3]
-- searchbox "Filter navigator" [ref=e5]
-- iframe "gsft_main" [ref=e12] (children f2e...):
-  - heading "Incident INC0010023" [level=2]
-  - button "Update" [ref=f2e3]
-  - textbox "Number" [disabled] [ref=f2e8]: INC0010023
-  - combobox "Priority" [ref=f2e14]
-  - textbox "Work notes" [ref=f2e20]
+link "ServiceNow Home" @e3
+searchbox "Filter navigator" @e5
+iframe "gsft_main" @e12 (children f2e...):
+ heading "Incident INC0010023" [level=2]
+ button "Update" @f2e3
+ textbox "Number" [disabled] @f2e8: INC0010023
+ combobox "Priority" @f2e14
+ textbox "Work notes" @f2e20
 ```
 
 Buttons, links, fields, checkboxes, radios, switches, sliders, tabs, menu and tree items, iframes and clickable
-(`cursor=pointer`) generic elements keep their ref. Headings, dialogs, alerts, status lines, tab lists, tables, list
-boxes and menus (with the options inside them), and named regions, forms, navigation, main areas and groups are kept as
-context without a ref; everything else is dropped. Text, `/url` and paragraph lines appear only with `--find` or
-`--full`; `--full` keeps every line and ignores `--find`. Iframe lines show the frame's name and the
-prefix its children use. A ref stays bound to the same element until its frame navigates; then the tool answers
+(`cursor=pointer`) generic elements keep their ref (rendered as `@e3` and accepted as either `e3` or `@e3`). Headings, dialogs, alerts, status lines, tab lists, tables, list
+boxes and menus (with up to 15 options shown per parent, keeping selected/active options plus an omitted marker), and named regions, forms, navigation, main areas and groups are kept as
+context without a ref (empty structural containers with no kept descendants are pruned); everything else is dropped. Text, `/url` and paragraph lines appear only with `--find` or
+`--full`; `--full` keeps every line and ignores `--find`. `--exclude-chrome` omits `navigation`, `banner`, and `contentinfo` subtrees, and `--viewport` keeps elements intersecting the current viewport. Iframe lines show the frame's name and the
+prefix its children use. `snapshot` is returned as a single newline-joined string (1-space indentation, each line capped at 160 chars). A ref stays bound to the same element until its frame navigates; then the tool answers
 `stale_ref` and the next `snapshot` renumbers. A scoped `snapshot --ref` also makes refs outside its scope `stale_ref`,
 and a ref whose element was removed answers `ref_not_found`. Each frame's navigation count is read before the snapshot is taken, so
 a frame that navigates while it is taken makes its refs stale at once: that reply says `refs_valid: false` and
 `navigated: true`, and a note asks for a fresh `snapshot`.
 
 Actions that do not navigate return a compact envelope: `target_line`, `value_after` (after `fill`, `type`, `select`,
-`check`, `uncheck`, and `press` on a ref), a `changes` diff (at most 40 added and 40 removed lines, each side within
-half the byte budget, `truncated` when cut), `refs_valid`, `new_tab` and `downloads`. When the page navigated (a
-popup counts), a dialog was handled, or `--snapshot` was passed, the full snapshot comes back instead.
+`check`, `uncheck`, and `press` on a ref), a `changes` diff with `added`, `changed` (same `@ref` with modified text), and `removed` buckets (at most 25 lines per bucket, budgeted within the byte budget; empty buckets omitted; `truncated` when cut), plus `refs_valid`, `new_tab`, `dialogs`, and `downloads` only when non-default. Narrowing a snapshot with `--find` or `--ref` preserves the unfiltered diff baseline so the next action diffs only real DOM changes. When the page navigated (a
+popup counts), a dialog was handled, or `--snapshot` was passed, the full snapshot comes back instead. Pass `--no-snapshot` to omit both `snapshot` and `changes`.
 
 ## Output contract (for agent authors)
 
-Runtime replies are compact single-line JSON with `contract_version: 1`. The complete
-encoded CLI/socket reply, including escaping/newline, is bounded to 24,000 UTF-8 bytes,
-except CLI `text`: it returns up to the configured `max_chars` (0 means unlimited), which can exceed that byte budget.
-An MCP reply carries the same compact JSON twice, as text and as structuredContent; each copy is bounded to
-7,000 UTF-8 bytes, and the whole serialized tool reply stays under 24,000, including text reads with an unlimited character cap.
+Runtime replies are compact single-line JSON with `contract_version: 2`. Default/empty
+envelope fields (`truncated: false`, `refs_valid: true`, `navigated: false`, `sign_in_suspected: false`,
+empty `frames`/`dialogs`/`downloads`/`changes`, `snapshot_file` when not truncated, and zero-event
+`observed`/`diagnostics`) are omitted so clean replies stay small, and `untrusted` lists only
+page-derived keys actually present in the reply. The complete
+encoded CLI/socket reply, including escaping/newline, is bounded to 24,000 UTF-8 bytes
+(with snapshots defaulting to 8,000 bytes),
+except CLI `text`: it returns up to the configured `max_chars` (default `8000`; `0` means unlimited), which can exceed that byte budget.
 Overflow is preserved under an
 immutable `output_id`; read `output --id ID --offset 0` and follow `next_offset` until
 null. The overflow reply still carries the page's `url`, `title` and `untrusted`; every `output` page is
@@ -389,8 +381,7 @@ receipts, unknown receipts of reads (such as those a restart leaves) and resolve
 It keeps unknown receipts that may record a write (commit verbs, upload, eval, a command
 that ran, an interrupted non-read), the screenshots and saved responses named for them,
 and open handoffs, and reports `cleared_commands`, `retained_commands`, `cleared_handoffs`
-and `retained_handoffs`. `commit journal --clear --include-unknown` (MCP `browser_commit`
-with `include_unknown`) deletes those too.
+and `retained_handoffs`. `commit journal --clear --include-unknown` deletes those too.
 Overflow JSON saved under a random ID names no receipt and is always deleted. A file that
 cannot be removed (held open) is counted in `files_not_removed` and removed by a later clear.
 Links in an evidence folder are removed, never followed; a linked evidence folder is
@@ -414,12 +405,14 @@ command. Query strings, fragments, URL credentials, request/response headers and
 are omitted. Events are scoped to the owning session and command; `truncated` and
 `dropped` report when the capture limit was reached. Diagnostic messages are untrusted
 page data, and the existing `observed` counts remain separate from business success.
-Ordinary replies contain only `diagnostics.event_count`, `truncated` and `dropped`;
-inspect `state --command ID` or `journal --command ID` for the retained events.
+Ordinary replies omit `diagnostics` when zero events were captured and dropped; otherwise
+they carry only `diagnostics.event_count`, `truncated` and `dropped`.
+Inspect `state --command ID` or `journal --command ID` for the retained events (the SQLite
+receipt always records the full `diagnostics` summary).
 Free-form message redaction uses credential-key and token heuristics; unrelated
 application text is still application data.
 
-Add `--trace` to a browser command (MCP `trace=true`) to retain a sanitized Playwright
+Add `--trace` to a browser command to retain a sanitized Playwright
 trace ZIP linked as `trace_file` in its receipt. It covers the synchronous action,
 including an action that subsequently waits for expectations. Only action names and
 timings are retained: DOM snapshots, screenshots, source, action parameters and network
@@ -430,9 +423,9 @@ evidence. `trace_error` reports capture failures without changing the action's o
 Incompatible wire protocols require an explicit shared-profile restart. Implementation
 hashes include every package module. A restart may affect other sessions; it never
 replays a command. Explicit help/version remain human-readable.
-These capabilities use daemon protocol 3. A protocol-2 daemon is refused before a
-command is sent, including through MCP, so it cannot silently ignore pagination or
-trace options. Preserve each session's work before explicitly restarting a shared profile.
+These capabilities use daemon protocol 4 (`contract_version: 2`). An older daemon is refused before a
+command is sent so it cannot silently ignore compact snapshot options, `batch`, or `--no-snapshot`.
+Preserve each session's work before explicitly restarting a shared profile.
 
 Status/doctor health probes use a short diagnostic deadline. Normal commands validate
 the recorded protocol and send one actual request under their own deadline, without
@@ -529,7 +522,7 @@ Real environment variables, read lazily; no `.env` loading (the tool must run ba
 | `AGENT_BROWSER_BROWSER` / `AGENT_BROWSER_EXE` | `msedge` (default) or `chrome`; an explicit executable. |
 | `AGENT_BROWSER_HEADLESS` | `true` = no window (tests). A human cannot sign in headless. |
 | `AGENT_BROWSER_TIMEOUT_SECONDS` | Default action timeout (15). |
-| `AGENT_BROWSER_MAX_BYTES` / `AGENT_BROWSER_MAX_CHARS` | Snapshot byte budget (16000, at least 500); `text` character cap on launch/per-call (default 20000; 0 = unlimited). |
+| `AGENT_BROWSER_MAX_BYTES` / `AGENT_BROWSER_MAX_CHARS` | Snapshot byte budget (8000, at least 500); `text` character cap on launch/per-call (default 8000; 0 = unlimited). |
 | `AGENT_BROWSER_AUTOSTART` | `false` stops `goto` and `check URL` from starting a browser on their own (they start one only when none runs or the last one died, and never for a call that fails its argument checks, such as a bad `--timeout`). |
 | `AGENT_BROWSER_LAUNCHER` | `popen` (default) or `wmi`: how the daemon is detached from the shell. `start` and `status` report `popen-breakaway` when the daemon left the shell's Job. Any other value, and `wmi` outside Windows, uses `popen`. |
 | `AGENT_BROWSER_IDLE_SECONDS` | Daemon stops after this much inactivity (default 0 = never). Any request counts, `poll`, `wait` and `state` included; an open handoff nobody polls does not. |
@@ -724,8 +717,8 @@ Job; on that warning, set `AGENT_BROWSER_LAUNCHER=wmi`.
 
 ```powershell
 cd agent-browser
-python -m pip install -e ".[dev,mcp]"   # pytest; without the mcp extra the MCP tests are skipped
-python -m pytest                         # every module against fakes: CLI, daemon, runtime, actions, API, MCP, policy, snapshots, skill
+python -m pip install -e ".[dev]"   # pytest
+python -m pytest                    # every module against fakes: CLI, daemon, runtime, actions, API, policy, snapshots, skill
 ```
 
 ## Live smoke test
@@ -764,7 +757,7 @@ Small modules behind a thin entry point; every OS edge is a module-level seam th
 | Client protocol | one JSON line over a loopback socket; remote errors re-raised through `_tag()` so `main()` maps exit codes the same way for local and remote failures. |
 | Snapshot pure layer | `parse_ai_snapshot`, `frame_prefixes`, `filter_snapshot`, `budget_lines`, `diff_lines`: pure functions over Playwright's ai-mode text, tested against captured real output. |
 | Daemon | `Daemon` owns one persistent context; context-level dialog and page listeners, per-page download, navigation and error listeners; per-frame navigation counters, read before each snapshot, that turn a ref from a navigated frame into `stale_ref`; heal-once re-snapshot when a scoped snapshot reset Playwright's ref map; settle across frames. `OperatingMixin.dispatch` (`runtime.py`) runs first for every request: it routes it to the caller's session, resolves `commit` and `poll`, keeps receipts and expectations, refuses a command bound to a current tab the session has not seen since it changed, and runs `wait` as a cooperative poll; the rest reach an `h_<verb>` handler (`reach.py` wraps `click` and owns `screenshot`). |
-| Client verbs | `start`, session-scoped `stop`, `status`, `clean`, `doctor`, human handoff and typed optional MCP. |
+| Client verbs | `start`, session-scoped `stop`, `status`, `clean`, `doctor`, and human handoff. |
 | CLI | argparse with a shared parent parser, MSYS argument de-mangling, UTF-8 stdout on pipes, `_emit_error`, exit mapping. |
 
 Why a daemon and not a fresh Playwright connection per command: Playwright numbers refs inside the injected script of
@@ -795,14 +788,14 @@ one refills it with the same numbers; a frame navigation reuses numbers (hence t
 | `guarded` on `fill` / `type` / `press` | The field, or the focused field the keys would land in, looks like a password or code field. The human types it in the window; then `wait --signed-in <host>`, or on a sign-in page outside `allowed_hosts`, `needs-human --signed-in <host>` and `state --handoff ID`. |
 | `guarded` from `check URL` | The page, or one of its redirects, went to a host outside loopback and was blocked; `details.blocked_external` names it. |
 | `action_failed` "Could not confirm the field…" | The credential check could not inspect the field (page navigating, frame detached, focus inside a custom element's closed shadow root). Take a fresh `snapshot` and retry; give `press` a ref if a press without one keeps failing. |
-| `unsaved_changes` | The page has edits and they were kept. Click its Save/Update button, or re-run with `--discard-changes` (MCP: `browser_commit` with `discard_changes`, operation `stop` for a stop) once the user agreed to lose them. A refused `stop` lists the kept tabs in `details.tabs` and closed the rest. |
+| `unsaved_changes` | The page has edits and they were kept. Click its Save/Update button, or re-run with `--discard-changes` once the user agreed to lose them. A refused `stop` lists the kept tabs in `details.tabs` and closed the rest. |
 | `config` from `start` naming a policy key (`permission`, `profiles`, `evidence_max_bytes`, ...) | `config.json` has a malformed profile policy or a key the tool does not know (a typo). `start` checks it before launching a browser; fix the named key and start again. |
 | `Profile path is too long` (class `config`) | Set `AGENT_BROWSER_HOME` to a short path inside your user profile, such as `%LOCALAPPDATA%\ab`. |
 | `browser_launch` with a log tail | Read `daemon.log`; `agent-browser doctor` decodes Edge and Chrome policies (`DeveloperToolsAvailability=2`, `ForceEphemeralProfiles`). Try `--browser chrome`. |
 | `profile_in_use` | A stray browser holds the profile folder. `agent-browser clean --profile <p>`. From `stop` or `clean` with `details.still_running`: those processes are still running; wait a few seconds and run the command again (the session record is kept, so it looks again), then end the listed pids in Task Manager. From `clean --purge-profile`: a program (a browser, an editor, a virus scan) still holds files of the profile named in `details.profiles_purge_failed`; close it and run the purge again. |
 | `doctor` shows `home_private` as `warn` | Windows: move `AGENT_BROWSER_HOME` inside your user profile (`%LOCALAPPDATA%\ab`) or make sure only your account can read that folder. POSIX: `chmod 700` each listed profile folder. |
 | The window is not visible | Check the taskbar; use `agent-browser needs-human` for an authorized human handoff. |
-| Output looks cut off | The Bash tool caps output at 30,000 chars; replies stay under 24 KB except CLI `text`, whose `--max-chars` controls its size. Full snapshots are written to `last_snapshot.txt` (`snapshot_file`); MCP text overflow is readable with `browser_output`. |
+| Output looks cut off | The Bash tool caps output at 30,000 chars; replies stay under 24 KB except CLI `text`, whose `--max-chars` controls its size (default 8,000). Truncated snapshots are written to `last_snapshot.txt` (`snapshot_file`). |
 | Git Bash turned `/incident.do` into `C:/Program Files/Git/incident.do` | The tool de-mangles arguments when `MSYSTEM` is set and says so in `note` on success or `error.note` on failure (at most 300 characters per argument); prefer host names and never start an argument with `/`. |
 | A Bash call was denied by the shell guard | The user's PreToolUse guard denies statements starting with `echo`, `cat`, `type`, `set` when the command mentions a secret word. One `agent-browser` command per call, nothing before it. |
 | `stale_code: true` in `status` | Package implementation changed; explicitly stop/restart the shared profile. |

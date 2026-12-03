@@ -251,7 +251,7 @@ def test_check_local_path_refuses_profile_store_even_when_cwd_is_inside_it(tmp_p
     _refused("session.json", paths, {})
 
 def test_check_local_path_refuses_profile_store_when_caller_cwd_is_an_ancestor_of_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The default home sits under %LOCALAPPDATA% and an MCP server often runs from the user's home:
+    # The default home sits under %LOCALAPPDATA% and a caller often runs from the user's home:
     # nothing on that route is dot-named, so the store deny is the only protection.
     paths = _store(tmp_path)
     monkeypatch.chdir(tmp_path)

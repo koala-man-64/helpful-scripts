@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agent_browser_core import api, cli, common, evidence, mcp_server
+from agent_browser_core import api, cli, common, evidence
 from conftest import FakeDialog, FakeElement, FakeLocator
 
 
@@ -56,7 +56,11 @@ def test_api_uses_cookie_context_without_redirects_or_retries_and_disposes(make_
     assert calls[0][0] == "http://x/api/items"
     assert calls[0][1]["max_redirects"] == calls[0][1]["max_retries"] == 0
     assert result["body"] == {"result": []} and response.disposed
-    assert "Set-Cookie" not in result["headers"]
+    assert "headers" not in result and "headers" not in result["untrusted"]
+    response2 = Response(headers={"Content-Type": "application/json", "Set-Cookie": "hidden"})
+    request_context(ctx, response2)
+    with_hdrs = daemon.dispatch("api", {"url": "/api/items", "include_headers": True}, 1)
+    assert "Set-Cookie" not in with_hdrs["headers"] and "headers" in with_hdrs["untrusted"]
 
 
 def test_redirect_auth_headers_and_body_do_not_escape(make_daemon):
@@ -317,19 +321,7 @@ def test_frame_context_masks_numeric_sign_in_control(make_daemon, monkeypatch):
     assert daemon._is_secret(page, object())
 
 
-def test_mcp_uses_the_same_dispatch_permission_gate(make_daemon, monkeypatch):
-    daemon, ctx, page = make_daemon(config={"permission": "act"})
-
-    def invoke(command, arguments, *, committing=False, **kwargs):
-        return daemon.dispatch("commit" if committing else command,
-                               {**arguments, **({"operation": command} if committing else {})}, 1)
-
-    monkeypatch.setattr(mcp_server.client, "invoke", invoke)
-    assert mcp_server.browser_eval("arbitrary()", "why", "manual")["error"]["class"] == "guarded"
-    assert mcp_server.browser_commit("click", "manual", target="e1")["error"]["class"] == "guarded"
-
-
-def test_mcp_upload_and_body_file_cannot_read_profile_token_files(make_daemon, tmp_path, monkeypatch):
+def test_upload_and_body_file_cannot_read_profile_token_files(make_daemon, tmp_path, monkeypatch):
     daemon, ctx, page = make_daemon(snapshot_text='- button "Upload" [ref=e1]\n')
     page.elements["e1"].is_file_input = True
     for target in (daemon.paths.session, daemon.paths.launch):
@@ -337,80 +329,33 @@ def test_mcp_upload_and_body_file_cannot_read_profile_token_files(make_daemon, t
     calls = request_context(ctx, Response())
     monkeypatch.chdir(daemon.paths.dir)  # the daemon's own cwd
 
-    def invoke(command, arguments, *, committing=False, **kwargs):
-        # client.invoke sends the MCP server's cwd. An IDE often starts it in the user's home,
-        # an ancestor of the default state folder, so that cwd root covers the store.
-        arguments = {**arguments, "_cwd": str(tmp_path)}
-        return daemon.dispatch("commit" if committing else command,
-                               {**arguments, **({"operation": command} if committing else {})}, 1)
-
-    monkeypatch.setattr(mcp_server.client, "invoke", invoke)
-    results = [
-        mcp_server.browser_upload("e1", [str(daemon.paths.launch)], "manual"),
-        mcp_server.browser_commit("upload", "manual", target="e1", files=[str(daemon.paths.session)]),
-        mcp_server.browser_commit("api", "manual", url="/items", method="POST", body_file=str(daemon.paths.session)),
-    ]
-    for result in results:
-        assert result["error"]["class"] == "guarded", result
-        assert "agent-browser state folder" in result["error"]["message"], result
+    for cmd, args in (
+        ("upload", {"target": "e1", "files": [str(daemon.paths.launch)], "_cwd": str(tmp_path)}),
+        ("commit", {"operation": "upload", "target": "e1", "files": [str(daemon.paths.session)], "_cwd": str(tmp_path)}),
+        ("commit", {"operation": "api", "url": "/items", "method": "POST", "body_file": str(daemon.paths.session), "_cwd": str(tmp_path)}),
+    ):
+        with pytest.raises(ValueError) as exc:
+            daemon.dispatch(cmd, args, 1)
+        assert exc.value.error_class == "guarded"
+        assert "agent-browser state folder" in str(exc.value)
     assert not calls and not page.elements["e1"].calls
 
 
-def test_mcp_commit_api_body_file_sends_json_content_type(make_daemon, tmp_path, monkeypatch):
-    daemon, ctx, page = make_daemon()
-    page.url = "http://x/app"
-    calls = request_context(ctx, Response())
-    work = tmp_path / "work"
-    work.mkdir()
-    (work / "payload.json").write_text('{"short_description": "x"}', encoding="utf-8")
-
-    def invoke(command, arguments, *, committing=False, **kwargs):
-        arguments = {**arguments, "_cwd": str(work)}  # what client.invoke sends from an MCP server started in work
-        return daemon.dispatch("commit" if committing else command,
-                               {**arguments, **({"operation": command} if committing else {})}, 1)
-
-    monkeypatch.setattr(mcp_server.client, "invoke", invoke)
-    result = mcp_server.browser_commit("api", "manual", url="/items", method="POST", body_file="payload.json")
-    assert "error" not in result, result
-    assert calls[-1][1]["headers"] == {"Accept": "application/json", "Content-Type": "application/json"}
-    assert calls[-1][1]["data"] == b'{"short_description": "x"}'
-    mcp_server.browser_commit("api", "manual", url="/items", method="PATCH", body_file="payload.json", content_type="application/merge-patch+json")
-    assert calls[-1][1]["headers"] == {"Accept": "application/json", "Content-Type": "application/merge-patch+json"}
-    mcp_server.browser_api("/items", "manual")
-    assert calls[-1][1]["headers"] == {"Accept": "application/json"} and calls[-1][1]["data"] is None
-
-
-def test_cli_and_mcp_send_byte_identical_body_headers(tmp_path, monkeypatch, capsys):
+def test_cli_commit_api_json_file_sends_body_headers(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "payload.json").write_text("{}", encoding="utf-8")
     sent = []
     monkeypatch.setattr(cli, "_session_for", lambda args, verb, autostart=False: (None, {}))
     monkeypatch.setattr(cli.core_session, "_request", lambda session, cmd, payload, timeout: sent.append(payload) or {"ok": True})
     assert cli.main(["commit", "api", "/items", "--method", "POST", "--json-file", "payload.json"]) == 0
-    recorded = []
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda command, arguments, **kw: recorded.append(arguments) or {"ok": True})
-    mcp_server.browser_commit("api", "s", url="/items", method="POST", body_file="payload.json")
-    assert json.dumps(sent[0]["headers"]) == json.dumps(recorded[0]["headers"]) == json.dumps(api.body_headers())
+    assert json.dumps(sent[0]["headers"]) == json.dumps(api.body_headers())
 
 
 @pytest.mark.parametrize("content_type", ["", "  ", "text/plain\nX-Injected: yes", "text/plain\r", "text/\x00plain"])
-def test_content_type_must_be_one_non_empty_header_line(content_type, monkeypatch):
+def test_content_type_must_be_one_non_empty_header_line(content_type):
     with pytest.raises(ValueError) as err:
         api.body_headers(content_type)
     assert err.value.error_class == common.ERR_VALIDATION
-    calls = []
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda *a, **kw: calls.append(a) or {})
-    result = mcp_server.browser_commit("api", "s", url="/items", method="POST", body_file="payload.json", content_type=content_type)
-    assert result["error"]["class"] == common.ERR_VALIDATION and not calls
-
-
-def test_content_type_without_a_body_file_is_a_usage_error(monkeypatch):
-    calls = []
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda *a, **kw: calls.append(a) or {})
-    for kwargs in ({"operation": "api", "url": "/items", "method": "POST"}, {"operation": "click", "target": "e1"}):
-        result = mcp_server.browser_commit(session_id="s", content_type="application/json", **kwargs)
-        assert result["error"]["class"] == common.ERR_USAGE, kwargs
-    assert not calls
 
 
 def test_screenshot_refuses_to_replace_existing_file(make_daemon, tmp_path):
@@ -576,7 +521,7 @@ def test_api_inline_masks_outgoing_and_replacement_cookies(make_daemon, replacem
         return response
 
     ctx.request = SimpleNamespace(fetch=fetch)
-    result = daemon.dispatch("api", {"url": "/api/items"}, 1)
+    result = daemon.dispatch("api", {"url": "/api/items", "include_headers": carrier == "header"}, 1)
     assert old not in json.dumps(result) and new not in json.dumps(result)
     shown = result["body"]["result"] if carrier == "body" else result["headers"]["X-Diagnostic"]
     assert shown == ("*** ***" if replacement else "***")
@@ -604,7 +549,7 @@ def test_api_inline_withholds_body_and_headers_if_either_cookie_snapshot_fails(m
         return original_fetch(*args, **kwargs)
 
     ctx.request.fetch = fetch
-    result = daemon.dispatch("api", {"url": "/api/items"}, 1)
+    result = daemon.dispatch("api", {"url": "/api/items", "include_headers": True}, 1)
     assert len(calls) == 1
     assert result["body_withheld"] == "unverified" and result["body"] == api.WITHHELD["unverified"]
     assert result["headers"] == {} and token not in json.dumps(result)
@@ -765,10 +710,10 @@ def test_api_header_values_are_scrubbed_and_a_withheld_body_drops_them(make_daem
     page.url = page.main_frame.url = SN_PAGE
     page.main_frame.g_ck = live
     request_context(ctx, Response(200, {"X-Debug": f"seen {live}", "ETag": f'"{live}"', "Content-Type": "text/plain", f"X-{live}": "1"}, b"ok"))
-    result = daemon.dispatch("api", {"url": "/x"}, 1)
+    result = daemon.dispatch("api", {"url": "/x", "include_headers": True}, 1)
     assert result["headers"] == {"X-Debug": "seen ***", "ETag": '"***"', "Content-Type": "text/plain", "X-***": "1"} and result["body_masked"] == 3
     request_context(ctx, Response(200, {"X-Debug": _escaped(live, "percent")}, b"ok"))
-    result = daemon.dispatch("api", {"url": "/x"}, 1)
+    result = daemon.dispatch("api", {"url": "/x", "include_headers": True}, 1)
     assert result["body_withheld"] == "session_token" and result["headers"] == {}
 
 

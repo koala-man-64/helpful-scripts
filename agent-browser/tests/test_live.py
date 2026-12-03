@@ -106,10 +106,15 @@ class Cli:
         assert self.ok("status")["running"] is False
 
 
+def _snap_lines(env: dict) -> list[str]:
+    snap = env.get("snapshot") or ""
+    return snap.splitlines() if isinstance(snap, str) else list(snap)
+
+
 def ref(env: dict, pattern: str) -> str:
-    for line in env.get("snapshot") or []:
+    for line in _snap_lines(env):
         if re.search(pattern, line):
-            m = re.search(r"\[ref=([^\]]+)\]", line)
+            m = re.search(r"@((?:f\d+)?e\d+)\b", line)
             assert m, line
             return m.group(1)
     raise AssertionError(f"no line matches {pattern!r} in {env.get('snapshot')}")
@@ -144,22 +149,23 @@ def test_start_survives_the_process_that_spawned_it(cli: Cli) -> None:
 def test_goto_outer_exposes_iframe_refs(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/outer.html")
     assert env["navigated"] is True
-    lines = env["snapshot"]
-    assert any("[ref=e" in l for l in lines)
-    frame_refs = [l for l in lines if re.search(r"\[ref=f\d+e\d+\]", l)]
+    lines = _snap_lines(env)
+    assert any("@e" in l for l in lines)
+    frame_refs = [l for l in lines if re.search(r"@f\d+e\d+\b", l)]
     assert frame_refs, lines
     assert env["frames"][0]["name"] == "gsft_main"
     prefix = env["frames"][0]["prefix"]
-    assert all(f"[ref={prefix}e" in l for l in frame_refs)
-    assert any(l.startswith('- iframe "gsft_main"') for l in lines)
+    assert all(f"@{prefix}e" in l for l in frame_refs)
+    assert any(l.startswith('iframe "gsft_main"') for l in lines)
 
 
 def test_fill_and_click_inside_iframe(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/outer.html")
     caller, save = ref(env, r'textbox "Caller"'), ref(env, r'button "Save"')
     filled = cli.ok("fill", caller, "Abel")
-    assert filled["value_after"] == "Abel" and filled["navigated"] is False
-    assert any("Abel" in l for l in filled["changes"]["added"])
+    assert filled["value_after"] == "Abel" and filled.get("navigated", False) is False
+    changed = filled["changes"].get("changed", []) + filled["changes"].get("added", [])
+    assert any("Abel" in l for l in changed), filled["changes"]
     cli.ok("click", save)
     assert "saved:Abel" in cli.ok("text")["text"]
 
@@ -188,7 +194,7 @@ def test_reload_invalidates_iframe_refs(cli: Cli, base_url: str) -> None:
 
 def test_rows_refs_stay_bound_to_elements(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/rows.html")
-    remove_refs = [re.search(r"\[ref=([^\]]+)\]", l).group(1) for l in env["snapshot"] if 'button "Remove"' in l]  # type: ignore[union-attr]
+    remove_refs = [re.search(r"@((?:f\d+)?e\d+)\b", l).group(1) for l in _snap_lines(env) if 'button "Remove"' in l]  # type: ignore[union-attr]
     assert len(remove_refs) == 10
     cli.ok("click", remove_refs[2])
     cli.ok("click", remove_refs[6])  # the ref from before the first click still points at row 7
@@ -199,11 +205,11 @@ def test_rows_refs_stay_bound_to_elements(cli: Cli, base_url: str) -> None:
 def test_secret_fields_are_refused(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/secret.html")
     assert env["sign_in_suspected"] is True and "password_field" in env["sign_in_reasons"]
-    for pattern in (r'textbox "Password" \[', r'textbox "Verification code"', r'textbox "Password \(rich\)"'):
+    for pattern in (r'textbox "Password" @', r'textbox "Verification code"', r'textbox "Password \(rich\)"'):
         code, _out, err = cli("fill", ref(env, pattern), "hunter2")
         assert code == 2 and err["class"] == "guarded", (pattern, err)
     # A targetless key press goes to the focused element; focusing the password field must not open a side door.
-    cli.ok("click", ref(env, r'textbox "Password" \['))
+    cli.ok("click", ref(env, r'textbox "Password" @'))
     code, _out, err = cli("press", "x")
     assert code == 2 and err["class"] == "guarded", err
     cli.ok("press", "Tab")
@@ -216,7 +222,7 @@ def test_secret_fields_are_refused(cli: Cli, base_url: str) -> None:
 
 def test_keys_aimed_elsewhere_never_land_in_a_password(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/secret.html")
-    cli.ok("click", ref(env, r'textbox "Password" \['))
+    cli.ok("click", ref(env, r'textbox "Password" @'))
     # Playwright focuses the target, then sends keys to whatever holds focus; a heading cannot take focus.
     # fill retargets a label to its control.
     for args in (("press", "a", "h1"), ("type", "h1", "x", "--append"), ("fill", "label[for=pw]", "x")):
@@ -225,7 +231,7 @@ def test_keys_aimed_elsewhere_never_land_in_a_password(cli: Cli, base_url: str) 
     assert cli.ok("eval", "document.getElementById('pw').value")["value"] == ""
     # A focusable target takes the focus, so the keys land where intended.
     assert cli.ok("press", "a", ref(env, r'textbox "Username"'))["value_after"] == "a"
-    cli.ok("click", ref(env, r'textbox "Password" \['))
+    cli.ok("click", ref(env, r'textbox "Password" @'))
     cli.ok("fill", "label[for=user]", "rudy")
     assert cli.ok("eval", "document.getElementById('user').value")["value"] == "rudy"
 
@@ -272,26 +278,29 @@ def test_typed_secrets_never_reach_a_snapshot(cli: Cli, base_url: str) -> None:
     filled = cli.ok("fill", user_field, "Abel")
     hidden = (typed, card, "SECRET1")
     assert not any(h in json.dumps(filled) for h in hidden)
+    snap_file = cli.home / "profiles" / PROFILE / "last_snapshot.txt"
     for extra in ((), ("--find", "Confirm"), ("--find", "Card"), ("--full",)):
         reply = cli.ok("snapshot", *extra)
-        saved = Path(reply["snapshot_file"]).read_text(encoding="utf-8")  # last_snapshot.txt, rewritten by every snapshot
+        saved = snap_file.read_text(encoding="utf-8")  # last_snapshot.txt, rewritten by every snapshot
         for h in hidden:
             assert h not in json.dumps(reply) and h not in saved, (extra, h, reply["snapshot"])
     full = reply
-    for pattern in (r'textbox "Pass\w+" [^:]*\[ref=\w+\]: \*\*\*$', r'textbox "Card #" [^:]*\[ref=\w+\]: \*\*\*$',
-                    r'button "Key" [^:]*\[ref=\w+\]: \*\*\*$', r'textbox "User\w+" [^:]*\[ref=\w+\]: Abel$',
-                    r'textbox "Confirm" [^:]*\[ref=\w+\]:$', r'^\s+- text: \*\*\*$', r'/url: callback\.html\?code=\*\*\*&keep=1$',
-                    r'^\s+- textbox \[ref=\w+\]: \*\*\*$'):  # the table-layout PIN field
-        assert any(re.search(pattern, line) for line in full["snapshot"]), (pattern, full["snapshot"])
+    full_lines = _snap_lines(full)
+    for pattern in (r'textbox "Pass\w+" [^:]*@\w+: \*\*\*$', r'textbox "Card #" [^:]*@\w+: \*\*\*$',
+                    r'button "Key" [^:]*@\w+: \*\*\*$', r'textbox "User\w+" [^:]*@\w+: Abel$',
+                    r'textbox "Confirm" [^:]*@\w+:$', r'^\s+text: \*\*\*$', r'/url: callback\.html\?code=\*\*\*&keep=1$',
+                    r'^\s+textbox @\w+: \*\*\*$'):  # the table-layout PIN field
+        assert any(re.search(pattern, line) for line in full_lines), (pattern, full_lines)
     # Playwright 1.61 repeats the PIN in the row and cell names, 1.64 does not; either way it shows as *** or not at all.
-    assert all("***" in line or "PIN" not in line or "row" not in line for line in full["snapshot"])
+    assert all("***" in line or "PIN" not in line or "row" not in line for line in full_lines)
     # U+2028 in an href and U+0085 in a name stay inside their own line.
-    assert not any(line.lstrip().startswith('- button "Forged"') for line in full["snapshot"])
-    assert len(saved.splitlines()) == full["lines"] and not full["truncated"]
+    assert not any(line.lstrip().startswith('button "Forged"') for line in full_lines)
+    assert len(saved.splitlines()) == full["lines"] and not full.get("truncated")
     default = cli.ok("snapshot")
-    assert not any("e66" in line or '"Pay"' in line for line in default["snapshot"]), default["snapshot"]
-    assert all(len(line.splitlines()) == 1 for line in default["snapshot"] + full["snapshot"])
-    assert cli.ok("snapshot", "--find", typed)["snapshot"] == []
+    default_lines = _snap_lines(default)
+    assert not any("e66" in line or '"Pay"' in line for line in default_lines), default_lines
+    assert all(len(line.splitlines()) == 1 for line in default_lines + full_lines)
+    assert cli.ok("snapshot", "--find", typed)["snapshot"] == ""
     # Ambiguity candidates are described from the masked page, so a name labelled by the field's wrapper is clean.
     code, _out, err = cli("click", "--role", "button")
     assert code != 0 and err["class"] == "ambiguous" and err["details"]["candidates"], err
@@ -416,11 +425,11 @@ def test_downloads_land_under_the_profile(cli: Cli, base_url: str, live_home: Pa
 
 def test_big_page_respects_the_byte_budget(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/big.html")
-    assert env["truncated"] is True and env["lines"] > len(env["snapshot"])
+    assert env["truncated"] is True and env["lines"] > len(_snap_lines(env))
     assert len(json.dumps(env)) < 30000
     assert Path(env["snapshot_file"]).read_text(encoding="utf-8").count("\n") + 1 == env["lines"]
     found = cli.ok("snapshot", "--find", "Item 1999")
-    assert any("Item 1999" in l for l in found["snapshot"])
+    assert any("Item 1999" in l for l in _snap_lines(found))
 
 
 def test_page_text_never_reaches_hints(cli: Cli, base_url: str) -> None:
@@ -428,16 +437,16 @@ def test_page_text_never_reaches_hints(cli: Cli, base_url: str) -> None:
     code, _out, err = cli("select", ref(env, r'combobox "Pick"'), "zzz")
     assert code == 2 and err["hint"] == core_common._hint("select_not_found", PROFILE)
     assert any("agent-browser stop" in o for o in err["details"]["options"])
-    assert env["untrusted"] == core_common.UNTRUSTED_KEYS
-    assert not any(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", l) for l in env["snapshot"])
+    assert set(env["untrusted"]) == set(env) & set(core_common.UNTRUSTED_KEYS)
+    assert not any(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", l) for l in _snap_lines(env))
 
 
 def test_hidden_tab_panel_needs_a_tab_click(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/tabs.html")
     missing = cli.ok("snapshot", "--find", "Work notes")
-    assert missing["snapshot"] == [] and "No line matched" in missing.get("note", "")
+    assert missing["snapshot"] == "" and "No line matched" in missing.get("note", "")
     cli.ok("click", ref(env, r'tab "Notes"'))
-    assert any("Work notes" in l for l in cli.ok("snapshot", "--find", "Work notes")["snapshot"])
+    assert any("Work notes" in l for l in _snap_lines(cli.ok("snapshot", "--find", "Work notes")))
 
 
 def test_focus_fires_when_the_window_is_not_in_front(cli: Cli, base_url: str) -> None:
@@ -452,7 +461,7 @@ def test_late_iframe_is_reached_with_wait(cli: Cli, base_url: str) -> None:
     env = cli.ok("goto", f"{base_url}/outer_late.html")
     assert env["title"] == "Outer late"
     waited = cli.ok("wait", "--text", "Caller", "--timeout", "15")
-    assert any('textbox "Caller"' in l and re.search(r"\[ref=f\d+e", l) for l in waited["snapshot"])
+    assert any('textbox "Caller"' in l and re.search(r"@f\d+e", l) for l in _snap_lines(waited))
     assert waited["frames"] and waited["frames"][0]["name"] == "gsft_main"
 
 

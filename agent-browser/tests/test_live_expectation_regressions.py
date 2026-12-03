@@ -52,7 +52,7 @@ def test_cli_action_expectations_cover_value_state_count_persistence_and_downloa
     )
     assert saved["pending"] is False
     assert saved["executed"] is True
-    assert saved["navigated"] is True and saved["refs_valid"] is True
+    assert saved["navigated"] is True and saved.get("refs_valid", True) is True
     assert all(item["passed"] for item in saved["expectations"])
     with site.server.save_lock:
         assert site.server.save_calls == saves_before + 1

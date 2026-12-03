@@ -37,7 +37,7 @@ def test_version_prints_tool_and_version_and_exits_zero(capsys: pytest.CaptureFi
 def test_unknown_verb_is_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
     assert core_cli.main(["frobnicate"]) == 2
     payload = json.loads(capsys.readouterr().err)
-    assert payload["contract_version"] == 1 and payload["error"]["class"] == "usage"
+    assert payload["contract_version"] == core_common.CONTRACT_VERSION and payload["error"]["class"] == "usage"
 
 # ---------------------------------------------------------------------------
 # The error envelope contract (repo-wide: ValueError=2, RuntimeError=1, timeout class=124)
@@ -444,7 +444,7 @@ def test_interrupt_hint_points_at_the_receipt(monkeypatch: pytest.MonkeyPatch, c
     assert error_envelope(capsys.readouterr().err)["hint"] == core_common._hint("inspect_receipt", "work")
 
 
-def test_error_payload_shape_is_shared_by_cli_and_mcp(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_error_payload_matches_error_envelope_helper(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     exc = core_common._tag(ValueError("stale"), core_common.ERR_STALE_REF, hint="Run: snapshot", details={"executed": False})
     monkeypatch.setattr(core_cli, "_cmd_status", _raising_handler(exc))
     assert core_cli.main(["status"]) == 2
@@ -778,9 +778,9 @@ def test_start_and_text_max_chars_configuration(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setenv("AGENT_BROWSER_HOME", str(tmp_path / "home"))
     paths = core_common._paths("default")
 
-    # _launch_record defaults to 20,000 and honours --max-chars / AGENT_BROWSER_MAX_CHARS / config
+    # _launch_record defaults to DEFAULT_TEXT_CHARS (8,000) and honours --max-chars / AGENT_BROWSER_MAX_CHARS / config
     rec_default = core_session._launch_record(paths, SimpleNamespace(), "tok")
-    assert rec_default["max_chars"] == 20000
+    assert rec_default["max_chars"] == core_common.DEFAULT_TEXT_CHARS
 
     rec_flag = core_session._launch_record(paths, SimpleNamespace(max_chars=50000), "tok")
     assert rec_flag["max_chars"] == 50000

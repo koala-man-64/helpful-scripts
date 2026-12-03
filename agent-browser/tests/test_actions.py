@@ -31,19 +31,20 @@ def test_goto_exposes_iframe_refs_and_snapshot_is_the_last_key(make_daemon, oute
     assert result["frames"][0]["name"] == "gsft_main"
     prefix = result["frames"][0]["prefix"]
     assert prefix == "f1"
-    frame_refs = [l for l in result["snapshot"] if re.search(r"\[ref=f\d+e\d+\]", l)]
-    assert frame_refs and all(f"[ref={prefix}e" in l for l in frame_refs)
-    assert any(l.startswith('- iframe "gsft_main"') for l in result["snapshot"])
-    assert result["untrusted"] == core_common.UNTRUSTED_KEYS
+    snap_lines = result["snapshot"].splitlines()
+    frame_refs = [l for l in snap_lines if re.search(r"@f\d+e\d+\b", l)]
+    assert frame_refs and all(f"@{prefix}e" in l for l in frame_refs)
+    assert any(l.startswith('iframe "gsft_main"') for l in snap_lines)
+    assert set(result["untrusted"]) == set(result) & set(core_common.UNTRUSTED_KEYS)
     assert list(result.keys())[-1] == "snapshot"
     # the filter re-indents: the root wrapper is dropped, so top-level lines start at depth 0
-    assert result["snapshot"][0].startswith("- ") and not result["snapshot"][0].startswith("  -")
+    assert snap_lines[0] and not snap_lines[0].startswith(" ")
 
 
 def _ref(env: dict, pattern: str) -> str:
-    for line in env["snapshot"]:
+    for line in env["snapshot"].splitlines():
         if re.search(pattern, line):
-            return re.search(r"\[ref=([^\]]+)\]", line).group(1)  # type: ignore[union-attr]
+            return re.search(r"@((?:f\d+)?e\d+)\b", line).group(1)  # type: ignore[union-attr]
     raise AssertionError(f"no line matches {pattern!r}: {env['snapshot']}")
 
 
@@ -59,9 +60,9 @@ def test_click_returns_compact_act_envelope(make_daemon, outer_text: str) -> Non
     result = daemon.dispatch("click", {"target": ref}, 5.0)
 
     assert result["ok"] is True and result["action"] == "click"
-    assert result["target_line"] and f"[ref={ref}]" in result["target_line"]
-    assert result["changes"] == {"added": [], "removed": []}
-    assert result["refs_valid"] is True
+    assert result["target_line"] and f"@{ref}" in result["target_line"]
+    assert "changes" not in result  # empty changes omitted in v2
+    assert result.get("refs_valid", True) is True and "refs_valid" not in result
     assert "frames" not in result  # compact form: no full snapshot re-sent
 
 
@@ -103,7 +104,7 @@ def test_frame_that_navigates_while_the_snapshot_is_taken_leaves_its_refs_stale(
     assert exc.value.error_class == core_common.ERR_STALE_REF
     assert page.elements["f1e4"].calls == []
     # Only the moved frame's refs are stale; the main frame's still resolve.
-    assert daemon.dispatch("click", {"target": "e4"}, 5.0)["refs_valid"] is True
+    assert daemon.dispatch("click", {"target": "e4"}, 5.0).get("refs_valid", True) is True
 
 
 def test_action_reply_reports_stale_refs_when_a_frame_navigates_during_its_snapshot(make_daemon, outer_text: str, monkeypatch) -> None:
@@ -113,7 +114,7 @@ def test_action_reply_reports_stale_refs_when_a_frame_navigates_during_its_snaps
 
     result = daemon.dispatch("click", {"target": "e4"}, 5.0)
 
-    assert "changes" in result  # the compact reply, which used to claim refs_valid: true
+    assert "snapshot" not in result and "frames" not in result  # the compact reply, which used to claim refs_valid: true
     assert result["refs_valid"] is False and result["navigated"] is True and result["effect"] == "navigated"
     assert core_common._hint("refs_moved") in result["note"]
 
@@ -309,7 +310,7 @@ def test_action_diff_reports_change_count_truncation(make_daemon, monkeypatch, s
     result = daemon.act_envelope(page, "click", None, before, navigated=False, loading=[], max_bytes=24000)
 
     assert result["changes"][side] == lines[:core_common.CHANGES_CAP]
-    assert result["truncated"] is (count > core_common.CHANGES_CAP)
+    assert result.get("truncated", False) is (count > core_common.CHANGES_CAP)
 
 
 def test_select_matches_label_case_insensitively_then_value(make_daemon, outer_text: str) -> None:
@@ -509,17 +510,17 @@ def test_snapshot_masks_password_value_everywhere_it_is_emitted(make_daemon, mon
         env = daemon.dispatch("snapshot", args, 5.0)
         assert "hunter2" not in json.dumps(env), args
         assert "hunter2" not in daemon.paths.last_snapshot.read_text(encoding="utf-8"), args
-        assert '- textbox "Field A" [ref=e2]: ***' in [line.strip() for line in env["snapshot"]], args
-    assert '- textbox "Name" [ref=e3]: Abel' in daemon.dispatch("snapshot", {}, 5.0)["snapshot"]
-    assert daemon.dispatch("snapshot", {"find": "hunter2"}, 5.0)["snapshot"] == []
+        assert 'textbox "Field A" @e2: ***' in [line.strip() for line in env["snapshot"].splitlines()], args
+    assert 'textbox "Name" @e3: Abel' in daemon.dispatch("snapshot", {}, 5.0)["snapshot"].splitlines()
+    assert daemon.dispatch("snapshot", {"find": "hunter2"}, 5.0)["snapshot"] == ""
     # A person types more while the agent clicks elsewhere: the change list stays clean.
     page.elements["e4"].click_side_effect = lambda: setattr(page, "snapshot_text", PASSWORD_PAGE.replace("hunter2", "hunter2-more"))
     daemon.dispatch("snapshot", {}, 5.0)
     result = daemon.dispatch("click", {"target": "e4"}, 5.0)
-    assert result["changes"] == {"added": [], "removed": []} and "hunter2" not in json.dumps(result)
+    assert "changes" not in result and "hunter2" not in json.dumps(result)
     # Clicking the field itself is not guarded; its target line is masked too.
     clicked = daemon.dispatch("click", {"target": "e2"}, 5.0)
-    assert clicked["target_line"] == '- textbox "Field A" [ref=e2]: ***' and "hunter2" not in json.dumps(clicked)
+    assert clicked["target_line"] == 'textbox "Field A" @e2: ***' and "hunter2" not in json.dumps(clicked)
 
 
 def test_snapshot_removes_a_password_from_the_table_row_around_it(make_daemon) -> None:
@@ -529,7 +530,8 @@ def test_snapshot_removes_a_password_from_the_table_row_around_it(make_daemon) -
     page.elements["e6"].secret_info = PASSWORD_INFO
     env = daemon.dispatch("snapshot", {"full": True}, 5.0)
     assert "hunter2" not in json.dumps(env) and "hunter2" not in daemon.paths.last_snapshot.read_text(encoding="utf-8")
-    assert '    - row "PIN ***" [ref=e3]:' in env["snapshot"] and '- textbox "Repeat ***" [ref=e7]: x' in env["snapshot"]
+    snap_lines = env["snapshot"].splitlines()
+    assert '  row "PIN ***" @e3:' in snap_lines and 'textbox "Repeat ***" @e7: x' in snap_lines
 
 
 def test_snapshot_overflow_output_carries_the_masked_text(make_daemon, monkeypatch) -> None:
@@ -542,7 +544,7 @@ def test_snapshot_overflow_output_carries_the_masked_text(make_daemon, monkeypat
     bounded = json.loads(cli._json_line(env))
     assert bounded["truncated"] is True and bounded["output_id"]
     saved = Path(bounded["output_file"]).read_text(encoding="utf-8")
-    assert "Padding button 899" in saved and '[ref=e2]: ***' in saved and "hunter2" not in saved
+    assert "Padding button 899" in saved and '@e2: ***' in saved and "hunter2" not in saved
 
 
 def test_snapshot_masks_values_it_cannot_clear(make_daemon, monkeypatch) -> None:
@@ -552,28 +554,28 @@ def test_snapshot_masks_values_it_cannot_clear(make_daemon, monkeypatch) -> None
     timeouts: list[int] = []
     original = daemon._secret_info
     monkeypatch.setattr(daemon, "_secret_info", lambda locator, timeout_ms=3000: timeouts.append(timeout_ms) or original(locator, timeout_ms))
-    assert daemon.dispatch("snapshot", {}, 5.0)["snapshot"] == [
-        '- textbox "First" [ref=e2]: one', '- textbox "Second" [ref=e3]: two', '- textbox "Third" [ref=e4]: ***']
+    assert daemon.dispatch("snapshot", {}, 5.0)["snapshot"].splitlines() == [
+        'textbox "First" @e2: one', 'textbox "Second" @e3: two', 'textbox "Third" @e4: ***']
     assert timeouts and all(0 < t <= core_common.SECRET_SCAN_TIMEOUT_MS for t in timeouts)
     monkeypatch.setattr(core_common, "SECRET_SCAN_CAP", 1)  # past the cap, values are masked
-    assert daemon.dispatch("snapshot", {}, 5.0)["snapshot"][:2] == ['- textbox "First" [ref=e2]: one', '- textbox "Second" [ref=e3]: ***']
+    assert daemon.dispatch("snapshot", {}, 5.0)["snapshot"].splitlines()[:2] == ['textbox "First" @e2: one', 'textbox "Second" @e3: ***']
     monkeypatch.setattr(core_common, "SECRET_SCAN_CAP", 200)
     monkeypatch.setattr(core_common, "SECRET_SCAN_BUDGET", 0.0)  # and past the time budget
-    assert all(line.endswith(": ***") for line in daemon.dispatch("snapshot", {}, 5.0)["snapshot"])
+    assert all(line.endswith(": ***") for line in daemon.dispatch("snapshot", {}, 5.0)["snapshot"].splitlines())
     monkeypatch.setattr(core_common, "SECRET_SCAN_BUDGET", 2.0)
     monkeypatch.setattr(daemon, "_secret_info", lambda locator, timeout_ms=3000: {"unknown": True})
-    assert all(line.endswith(": ***") for line in daemon.dispatch("snapshot", {}, 5.0)["snapshot"])
+    assert all(line.endswith(": ***") for line in daemon.dispatch("snapshot", {}, 5.0)["snapshot"].splitlines())
 
 
 def test_snapshot_checks_inputs_the_page_gives_another_role(make_daemon) -> None:
     # Playwright prints an input's value whatever its role: <input type=password role=button> is a valued button line.
     daemon, ctx, page = make_daemon(snapshot_text='- button "Key" [ref=e2]: rolesecret\n- button "Caption" [ref=e3]: shown\n')
     page.elements["e2"].secret_info = PASSWORD_INFO
-    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"][0].endswith(": rolesecret")  # a plain button caption
+    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"].splitlines()[0].endswith(": rolesecret")  # a plain button caption
     page.main_frame.input_roles = [["button link", "rolesecret"]]
-    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"] == ['- button "Key" [ref=e2]: ***', '- button "Caption" [ref=e3]: shown']
+    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"].splitlines() == ['button "Key" @e2: ***', 'button "Caption" @e3: shown']
     page.main_frame.input_roles = FakePlaywrightError("Execution context was destroyed")  # a frame mid-navigation
-    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"][0].endswith(": rolesecret")
+    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"].splitlines()[0].endswith(": rolesecret")
 
 
 def test_a_page_given_role_only_makes_lines_that_show_an_inputs_value_fields(make_daemon, monkeypatch) -> None:
@@ -585,8 +587,9 @@ def test_a_page_given_role_only_makes_lines_that_show_an_inputs_value_fields(mak
     original = daemon._secret_info
     monkeypatch.setattr(daemon, "_secret_info", lambda locator, timeout_ms=3000: calls.append(timeout_ms) or original(locator, timeout_ms))
     env = daemon.dispatch("snapshot", {"full": True, "max_bytes": 200000}, 5.0)
-    assert len(calls) == 1 and '- link "Item 399" [ref=e1399]' in [line.strip() for line in env["snapshot"]]
-    assert not any("***" in line for line in env["snapshot"])
+    snap_lines = env["snapshot"].splitlines()
+    assert len(calls) == 1 and 'link "Item 399" @e1399' in [line.strip() for line in snap_lines]
+    assert not any("***" in line for line in snap_lines)
 
 
 def test_a_decoy_input_cannot_spend_the_budget_on_page_text(make_daemon, monkeypatch) -> None:
@@ -597,21 +600,21 @@ def test_a_decoy_input_cannot_spend_the_budget_on_page_text(make_daemon, monkeyp
     calls: list[int] = []
     original = daemon._secret_info
     monkeypatch.setattr(daemon, "_secret_info", lambda locator, timeout_ms=3000: calls.append(timeout_ms) or original(locator, timeout_ms))
-    lines = daemon.dispatch("snapshot", {"full": True, "max_bytes": 200000}, 5.0)["snapshot"]
+    lines = daemon.dispatch("snapshot", {"full": True, "max_bytes": 200000}, 5.0)["snapshot"].splitlines()
     assert len(calls) == core_common.REMAP_SCAN_CAP  # page text found by its tag costs a check, but only this many
-    assert lines[:core_common.REMAP_SCAN_CAP] == [f"- listitem [ref=e{10 + i}]: Buy" for i in range(core_common.REMAP_SCAN_CAP)]
-    assert lines[-1] == "- listitem [ref=e409]: ***"  # past the cap, a line that may still be the input is masked
+    assert lines[:core_common.REMAP_SCAN_CAP] == [f"listitem @e{10 + i}: Buy" for i in range(core_common.REMAP_SCAN_CAP)]
+    assert lines[-1] == "listitem @e409: ***"  # past the cap, a line that may still be the input is masked
     # Once every such input is found, the remaining lines with its text are page text and are not checked.
     calls.clear()
     page.elements["e11"].secret_info = {**PASSWORD_INFO, "type": "text", "text": "Basket"}  # the input, and not a credential
-    lines = daemon.dispatch("snapshot", {"full": True, "max_bytes": 200000}, 5.0)["snapshot"]
+    lines = daemon.dispatch("snapshot", {"full": True, "max_bytes": 200000}, 5.0)["snapshot"].splitlines()
     assert len(calls) == 2 and not any(line.endswith("***") for line in lines)
 
 
 def test_a_role_attribute_cannot_hide_playwright_text_lines(make_daemon) -> None:
     daemon, ctx, page = make_daemon(snapshot_text='- paragraph [ref=e2]:\n  - text: visible\n- iframe [ref=e3]\n')
     page.main_frame.input_roles = [["text /url iframe", "visible"]]
-    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"] == ["- paragraph [ref=e2]:", "  - text: visible", '- iframe "gsft_main" [ref=e3]']
+    assert daemon.dispatch("snapshot", {"full": True}, 5.0)["snapshot"].splitlines() == ["paragraph @e2:", " text: visible", 'iframe "gsft_main" @e3']
 
 
 def test_snapshot_full_never_writes_href_secrets_to_last_snapshot(make_daemon) -> None:
@@ -619,7 +622,7 @@ def test_snapshot_full_never_writes_href_secrets_to_last_snapshot(make_daemon) -
     for args in ({"full": True}, {"find": "cb"}):
         env = daemon.dispatch("snapshot", args, 5.0)
         assert "SECRET" not in json.dumps(env) and "SECRET" not in daemon.paths.last_snapshot.read_text(encoding="utf-8")
-        assert "  - /url: https://x.com/cb?code=***&keep=1" in env["snapshot"]
+        assert " /url: https://x.com/cb?code=***&keep=1" in env["snapshot"].splitlines()
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +661,7 @@ def test_confirm_raised_by_eval_fails_with_dialog_after_running_and_is_not_repea
 
     # The error reported the dialog, so the next action is the compact change list rather than a full snapshot.
     after = daemon.dispatch("click", {"target": "e4"}, 5.0)
-    assert "changes" in after and "frames" not in after and after["dialogs"] == []
+    assert "snapshot" not in after and "frames" not in after and "dialogs" not in after
 
     accepted = daemon.dispatch("eval", {"reason": "test", "js": "confirm('Delete record?')", "accept_dialog": True}, 5.0)
     assert accepted["value"] is True and raised[-1].accepted_with == ""
@@ -861,7 +864,7 @@ def test_per_command_tab_targeting_preserves_current_tab_and_serves_isolated_ref
     assert snap2["tab"] == 2
     assert snap2["tab_id"] == "t2"
     assert snap2["url"] == "http://x/tab2"
-    assert snap2["snapshot_file"].endswith("last_snapshot_t2.txt")
+    assert "snapshot_file" not in snap2  # omitted when not truncated; file is still written on disk
     assert (daemon.paths.workspace / "last_snapshot_t2.txt").is_file()
     assert daemon.current is page1
 
@@ -1302,7 +1305,7 @@ def test_text_default_20k_cap_is_configurable_on_launch(make_daemon, outer_text:
     from types import SimpleNamespace
     from agent_browser_core import cli as core_cli, daemon as core_daemon
 
-    # 1. Default launch caps text at 20,000 characters
+    # 1. Default launch caps text at DEFAULT_TEXT_CHARS (8,000) characters
     daemon, ctx, page = make_daemon(snapshot_text=outer_text)
     long_body = "A" * 35000
     page.main_frame.body_text = long_body
@@ -1311,7 +1314,7 @@ def test_text_default_20k_cap_is_configurable_on_launch(make_daemon, outer_text:
     default_result = daemon.dispatch("text", {}, 5.0)
     assert default_result["truncated"] is True
     assert default_result["chars"] >= 35000
-    assert len(default_result["text"]) == 20000
+    assert len(default_result["text"]) == core_common.DEFAULT_TEXT_CHARS
 
     # 2. Launch with custom max_chars (e.g. 50000) raises the default cap
     daemon_50k, _, page_50k = make_daemon(snapshot_text=outer_text, max_chars=50000)
@@ -1319,14 +1322,14 @@ def test_text_default_20k_cap_is_configurable_on_launch(make_daemon, outer_text:
     page_50k.frames[1].body_text = ""
 
     result = daemon_50k.dispatch("text", {}, 5.0)
-    assert result["truncated"] is False
+    assert result.get("truncated", False) is False and "truncated" not in result
     assert result["chars"] >= 35000
     assert long_body in result["text"]
 
-    # CLI printing and the daemon socket keep the configured text cap; MCP uses bounded serialization.
+    # CLI printing and the daemon socket keep the configured text cap.
     assert core_cli._print_result(result, "default", "manual") == 0
     encoded_cli = json.loads(capsys.readouterr().out)
-    assert encoded_cli["truncated"] is False
+    assert encoded_cli.get("truncated", False) is False
     assert "output_id" not in encoded_cli
     assert long_body in encoded_cli["text"]
 
@@ -1337,7 +1340,7 @@ def test_text_default_20k_cap_is_configurable_on_launch(make_daemon, outer_text:
     core_daemon._Handler._reply(handler, {"ok": True, "result": result})
     wire_reply = json.loads(handler.wfile.getvalue().decode("utf-8"))
     assert wire_reply["ok"] is True
-    assert wire_reply["result"]["truncated"] is False
+    assert wire_reply["result"].get("truncated", False) is False
     assert "output_id" not in wire_reply["result"]
     assert long_body in wire_reply["result"]["text"]
 
@@ -1351,7 +1354,7 @@ def test_text_default_20k_cap_is_configurable_on_launch(make_daemon, outer_text:
     page_unlim.main_frame.body_text = long_body
     page_unlim.frames[1].body_text = ""
     unlim_result = daemon_unlim.dispatch("text", {}, 5.0)
-    assert unlim_result["truncated"] is False
+    assert unlim_result.get("truncated", False) is False
     assert long_body in unlim_result["text"]
 
 
@@ -1364,7 +1367,7 @@ def test_target_line_is_the_targets_own_line_not_a_line_that_spells_its_ref(make
 
     clicked = daemon.dispatch("click", {"target": "e3"}, 5.0)
 
-    assert clicked["target_line"] == '- button "Delete account" [ref=e3]'
+    assert clicked["target_line"] == 'button "Delete account" @e3'
     assert page.elements["e3"].calls == [("click", "left")] and page.elements["e2"].calls == []
 
 

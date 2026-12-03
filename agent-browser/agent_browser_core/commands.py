@@ -16,6 +16,8 @@ def commit(args: argparse.Namespace):
             setattr(inner, key, getattr(args, key, None))
     if getattr(args, "snapshot", False) and not getattr(inner, "snapshot", False):
         inner.snapshot = True
+    if getattr(args, "no_snapshot", False) and not getattr(inner, "no_snapshot", False):
+        inner.no_snapshot = True
     if getattr(args, "trace", False):
         inner.trace = True
     outer_expect = list(getattr(args, "expect", None) or [])
@@ -46,11 +48,33 @@ def extended(args: argparse.Namespace):
         except (ValueError, OSError) as exc:
             raise common._tag(ValueError("Form file must be valid UTF-8 JSON."), common.ERR_VALIDATION) from exc
         payload.update(cli._dialog_payload(args))
+    elif cmd == "batch":
+        paths, config = cli._caller_paths(args)
+        path = common._check_local_path(args.file, paths, config)
+        if path.stat().st_size > common.REQUEST_CAP // 2:
+            raise common._tag(ValueError("Batch file exceeds the input budget."), common.ERR_VALIDATION)
+        try:
+            payload = {"steps": json.loads(path.read_text(encoding="utf-8-sig"))}
+        except (ValueError, OSError) as exc:
+            raise common._tag(ValueError("Batch file must be valid UTF-8 JSON."), common.ERR_VALIDATION) from exc
+        payload.update(cli._dialog_payload(args))
     elif cmd == "table":
         payload = {"target": args.target, "next": args.next, "max_pages": args.max_pages, "max_rows": args.max_rows,
                    "columns": args.columns, "keys": args.keys, "export_format": args.export_format}
+        if args.max_cell_chars is not None:
+            payload["max_cell_chars"] = args.max_cell_chars
+        if args.offset is not None:
+            payload["offset"] = args.offset
+        if args.find is not None:
+            payload["find"] = args.find
     elif cmd == "api":
         payload = {"url": args.url, "method": args.method, "servicenow": args.servicenow}
+        if args.include_headers:
+            payload["include_headers"] = True
+        if args.fields is not None:
+            payload["fields"] = args.fields
+        if args.max_items is not None:
+            payload["max_items"] = args.max_items
         if args.json_file:
             paths, config = cli._caller_paths(args)
             payload["body_file"] = str(common._check_local_path(args.json_file, paths, config))
@@ -135,6 +159,9 @@ def configure(parser, sub, add, common_flags):
     p = add("fill-form", extended, "preflight and fill fields without submitting")
     p.add_argument("--file", required=True)
     _add_dialog_flags(p)
+    p = add("batch", extended, "run a bounded sequence of actions with one final diff")
+    p.add_argument("--file", required=True)
+    _add_dialog_flags(p)
     p = add("table", extended, "read a table; optionally traverse bounded pages and export rows")
     p.add_argument("target", nargs="?")
     p.add_argument("--next", help="stable selector for the next-page control; enables pagination")
@@ -143,11 +170,17 @@ def configure(parser, sub, add, common_flags):
     p.add_argument("--column", action="append", dest="columns", help="exact column header to include; repeatable")
     p.add_argument("--key", action="append", dest="keys", help="exact header used for row identity; repeat for composite keys")
     p.add_argument("--export", choices=("json", "csv"), dest="export_format", help="save an export in this session's evidence directory")
+    p.add_argument("--max-cell-chars", type=int, default=None, help="per-cell character cap, 20-2000 (default 250 inline, 2000 on export)")
+    p.add_argument("--offset", type=int, default=None, help="skip the first N matched rows")
+    p.add_argument("--find", metavar="TEXT", default=None, help="keep only rows containing TEXT (case-insensitive)")
     p = add("api", extended, "same-origin authenticated request")
     p.add_argument("url")
     p.add_argument("--method", default="GET", choices=("GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"))
     p.add_argument("--json-file")
     p.add_argument("--servicenow", action="store_true")
+    p.add_argument("--include-headers", action="store_true", help="include non-credential HTTP response headers in the reply")
+    p.add_argument("--fields", action="append", default=None, help="project JSON fields (comma-separated or repeatable dot-paths)")
+    p.add_argument("--max-items", type=int, default=None, help="cap items returned from a JSON array response")
     p = add("run", extended, "preview a built-in recipe; commit run executes it")
     p.add_argument("recipe", choices=("sn/add-work-note",))
     p.add_argument("--number", required=True)
@@ -161,5 +194,5 @@ def configure(parser, sub, add, common_flags):
         sp.add_argument("--label")
     sub.choices["screenshot"].add_argument("--annotate", action="store_true")
     # New verbs receive shared flags as well.
-    for name in ("commit", "state", "journal", "needs-human", "fill-form", "table", "api", "run"):
+    for name in ("commit", "state", "journal", "needs-human", "fill-form", "batch", "table", "api", "run"):
         _shared_flags(sub.choices[name])

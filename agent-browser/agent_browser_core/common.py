@@ -66,8 +66,8 @@ TOOL_NAME = "agent-browser"
 TOOL_VERSION = "0.2.0"
 
 
-CONTRACT_VERSION = 1
-PROTOCOL_VERSION = 3
+CONTRACT_VERSION = 2
+PROTOCOL_VERSION = 4
 BOOKMARKS_FILE = "bookmarks.json"
 
 
@@ -140,16 +140,16 @@ RECORD_NUMBER_RE = re.compile(r"(?:INC|SCTASK|RITM|CHG|PRB)\d{6,12}")   # the re
 SETTLE_CAP = 8.0
 
 
-DEFAULT_MAX_BYTES = 16000
+DEFAULT_MAX_BYTES = 8000
 
 
 STDOUT_BUDGET = 24000                  # Bash tool output is cut at 30,000 chars
 
 
-DEFAULT_TEXT_CHARS = 20000
+DEFAULT_TEXT_CHARS = 8000
 
 
-CHANGES_CAP = 40
+CHANGES_CAP = 25
 
 
 REQUEST_CAP = 2 * 1024 * 1024
@@ -188,7 +188,7 @@ ARTIFACT_RETENTION_DAYS = 7
 DEFAULT_WINDOW_SIZE = "1280,900"
 
 
-LINE_CHAR_CAP = 300
+LINE_CHAR_CAP = 160
 
 
 ACTIONABLE_ROLES = frozenset({
@@ -557,9 +557,9 @@ HINTS = {
     "guarded_path": "The file must be under the current folder, this session's downloads/shots folders, or a configured upload root.",
     "off_allowlist": "The page left the allowed hosts. Use: {tool} back --profile {profile}, or ask the user.",
     "off_allowlist_wait": "wait cannot watch a page outside allowed_hosts. For a sign-in on an identity provider, run: {tool} needs-human --signed-in <app host> --profile {profile} and poll it with: {tool} state --handoff <id> --profile {profile}; otherwise use: {tool} back --profile {profile}.",
-    "dialog": "A page dialog was answered Cancel and the command had already run; see details.dialogs and details.executed. Only if the user authorized accepting it, check the page, then repeat the action with --accept-dialog (and --dialog-text TEXT for a prompt); on MCP, browser_commit takes accept_dialog.",
+    "dialog": "A page dialog was answered Cancel and the command had already run; see details.dialogs and details.executed. Only if the user authorized accepting it, check the page, then repeat the action with --accept-dialog (and --dialog-text TEXT for a prompt).",
     "dialog_dismissed": "A page dialog was answered Cancel (see dialogs); this command's own result is still valid. Ask the user before repeating whatever opened it.",
-    "unsaved_changes": "The page has unsaved edits and they were kept. Click its Save/Update button first; only if the user agreed to lose them, repeat the command with --discard-changes (on MCP, only browser_commit takes discard_changes: for its page actions and operation stop).",
+    "unsaved_changes": "The page has unsaved edits and they were kept. Click its Save/Update button first; only if the user agreed to lose them, repeat the command with --discard-changes.",
     "action_timeout": "The element is hidden, disabled, or covered. Run: {tool} snapshot --profile {profile} and pick a visible enabled element, or: {tool} wait --ref <ref> --profile {profile}",
     "action_failed": "Run: {tool} snapshot --profile {profile} and try a different element or verb.",
     "wait_timeout": "Still waiting. Run the same wait command again, or ask the user whether sign-in is finished.",
@@ -614,7 +614,6 @@ HINTS = {
     "api_not_auth": "Not treated as a sign-in, so no handoff was opened (redirects are not followed). Check the endpoint and the account's access; if the session may have expired, run: {tool} needs-human --signed-in <app host> --profile {profile}",
     "api_auth_unavailable": "If the user must sign in, run: {tool} needs-human --signed-in <app host> --profile {profile}; otherwise open a classic ServiceNow form page in this tab and retry.",
     "api_body_withheld": "The body was withheld rather than risk returning a session token (body_withheld says why). Request a narrower data endpoint, or read the page with: {tool} text --profile {profile}",
-    "tool_arguments": "Check the tool's inputSchema from tools/list and call it again with valid arguments.",
 }
 
 

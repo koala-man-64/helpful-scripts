@@ -112,6 +112,16 @@ VALUE_JS = "el => ('value' in el && el.tagName !== 'BUTTON') ? String(el.value) 
 FRAME_LABEL_JS = "e => e.name || e.title || e.id || ''"
 
 
+IS_IN_VIEWPORT_JS = """el => {
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
+    && r.top < (window.innerHeight || 0) && r.left < (window.innerWidth || 0);
+}"""
+
+VIEWPORT_SCAN_CAP = 250
+VIEWPORT_SCAN_BUDGET = 2.0
+
+
 def is_secret_field(info: dict[str, Any], page_url: str = "", page_title: str = "") -> bool:
     if not info:
         return False
@@ -148,6 +158,9 @@ class Served:
     # Each ref's rendered line, keyed by the ref Playwright gave it. Looked up by key, never by searching the text:
     # a name or value can spell [ref=e5] itself.
     ref_lines: dict[str, str] = field(default_factory=dict)
+    # Full unfiltered default lines for action diffs so narrowed --find/--ref snapshots never explode the next diff.
+    baseline_lines: list[str] | None = None
+    viewport_incomplete: bool = False
 
 
 @dataclass
@@ -898,10 +911,48 @@ class BrowserEngine:
         self._pump_events(page)
         return all(self.nav_counts.get(frame, 0) == count for frame, count in served.nav_at_serve.items())
 
-    def _serve_snapshot(self, page: Any, *, full: bool = False, find: str | None = None, scope: str | None = None) -> Served:
+    def _viewport_refs(self, page: Any, parsed: Sequence[core_snapshots.SnapLine],
+                       prefixes: Mapping[str, str]) -> tuple[set[str], bool]:
+        """Refs intersecting the viewport, bounded by VIEWPORT_SCAN_CAP and VIEWPORT_SCAN_BUDGET.
+        Offscreen iframes skip their child refs without RPCs; errors or budget exhaustion fail-safe by keeping the ref."""
+        deadline = core_common._now() + VIEWPORT_SCAN_BUDGET
+        visible: set[str] = set()
+        hidden_prefixes: set[str] = set()
+        incomplete = False
+        checked = 0
+        for line in parsed:
+            if not line.ref:
+                continue
+            if line.prefix and line.prefix in hidden_prefixes:
+                continue
+            is_iframe = line.role == "iframe"
+            actionable = line.role in core_common.ACTIONABLE_ROLES or (line.role == "generic" and "cursor=pointer" in line.attrs)
+            if not is_iframe and not actionable:
+                continue
+            remaining_ms = int((deadline - core_common._now()) * 1000)
+            if remaining_ms <= 0 or checked >= VIEWPORT_SCAN_CAP:
+                visible.add(line.ref)
+                incomplete = True
+                continue
+            checked += 1
+            try:
+                in_view = bool(page.locator("aria-ref=" + line.ref).evaluate(IS_IN_VIEWPORT_JS, timeout=min(300, remaining_ms)))
+            except Exception:  # noqa: BLE001 - cross-origin or moving element: keep rather than silently hide
+                visible.add(line.ref)
+                incomplete = True
+                continue
+            if in_view:
+                visible.add(line.ref)
+            elif is_iframe and line.ref in prefixes:
+                hidden_prefixes.add(prefixes[line.ref])
+        return visible, incomplete
+
+    def _serve_snapshot(self, page: Any, *, full: bool = False, find: str | None = None, scope: str | None = None,
+                        exclude_chrome: bool = False, viewport: bool = False) -> Served:
         # The baseline is read before the snapshot: a frame that navigates while it is taken keeps the older
         # count, so its refs answer stale_ref instead of resolving against the new document.
         self._pump_events(page)
+        prev = self.served.get(page)
         before = {frame: self.nav_counts.get(frame, 0) for frame in [page.main_frame, *page.frames]}
         try:
             if scope:
@@ -913,11 +964,26 @@ class BrowserEngine:
         parsed = core_snapshots.parse_ai_snapshot(raw)
         by_prefix, frames, names, prefixes = self._frame_map(page, parsed)
         mask_refs, secret_refs, input_values = self._value_masks(page, parsed)
+        visible_refs: set[str] | None = None
+        viewport_incomplete = False
+        if viewport and not full:
+            visible_refs, viewport_incomplete = self._viewport_refs(page, parsed, prefixes)
         ref_lines: dict[str, str] = {}
         lines = core_snapshots.filter_snapshot(raw, full=full, find=find, frame_names=names, mask_refs=mask_refs,
-                                               input_values=input_values, secret_refs=secret_refs, ref_lines=ref_lines)
+                                               input_values=input_values, secret_refs=secret_refs, ref_lines=ref_lines,
+                                               exclude_chrome=exclude_chrome, visible_refs=visible_refs)
+        if not full and not find and not scope and not exclude_chrome and not viewport:
+            baseline_lines: list[str] | None = lines
+        elif not scope:
+            baseline_lines = core_snapshots.filter_snapshot(raw, full=False, find=None, frame_names=names,
+                                                            mask_refs=mask_refs, input_values=input_values,
+                                                            secret_refs=secret_refs)
+        elif prev is not None and prev.baseline_lines is not None and self._refs_current(page, prev):
+            baseline_lines = list(prev.baseline_lines)
+        else:
+            baseline_lines = None
         nav_at = {f: before.get(f, 0) for f in [page.main_frame, *by_prefix.values()]}  # a frame attached meanwhile: 0
-        served = Served(raw, lines, by_prefix, nav_at, frames, names, prefixes, mask_refs, secret_refs, input_values, ref_lines)
+        served = Served(raw, lines, by_prefix, nav_at, frames, names, prefixes, mask_refs, secret_refs, input_values, ref_lines, baseline_lines, viewport_incomplete)
         self.served[page] = served
         text = "\n".join(lines)
         try:
@@ -977,23 +1043,30 @@ class BrowserEngine:
 
     def snap_envelope(self, page: Any, *, full: bool = False, find: str | None = None, scope: str | None = None,
                       navigated: bool = False, requested_host: str | None = None, extra: dict[str, Any] | None = None,
-                      loading: Sequence[str] = (), max_bytes: int = core_common.DEFAULT_MAX_BYTES) -> dict[str, Any]:
-        served = self._serve_snapshot(page, full=full, find=find, scope=scope)
+                      loading: Sequence[str] = (), max_bytes: int = core_common.DEFAULT_MAX_BYTES,
+                      exclude_chrome: bool = False, viewport: bool = False) -> dict[str, Any]:
+        served = self._serve_snapshot(page, full=full, find=find, scope=scope,
+                                      exclude_chrome=exclude_chrome, viewport=viewport)
         lines, truncated = core_snapshots.budget_lines(served.lines, max_bytes)
         env = self._base_fields(page)
         tab_id = self._tab_id(page)
         snap_path = (self.paths.workspace / f"last_snapshot_{tab_id}.txt") if (tab_id and len(self.pages) > 1) else self.paths.last_snapshot
-        env.update({"frames": served.frames, "lines": len(served.lines), "truncated": truncated,
-                    "snapshot_file": str(snap_path).replace("\\", "/")})
+        if served.frames:
+            env["frames"] = served.frames
+        env["lines"] = len(served.lines)
         notes = []
         if truncated:
+            env["truncated"] = True
+            env["snapshot_file"] = str(snap_path).replace("\\", "/")
             notes.append(core_common._hint("truncated", self.profile))
+        if served.viewport_incomplete:
+            notes.append("Viewport check hit its scan budget or an unreadable element; unchecked elements were kept.")
         if loading:
             env["frames_loading"] = [core_common.sanitize_text(l, 80) for l in loading]
             notes.append(core_common._hint("frames_loading", self.profile))
         reasons = self._sign_in_reasons(page, requested_host)
-        env["sign_in_suspected"] = bool(reasons)
         if reasons:
+            env["sign_in_suspected"] = True
             env["sign_in_reasons"] = reasons
             notes.append(core_common._hint("sign_in", self.profile))
         if self._off_allowlist(page):
@@ -1003,23 +1076,72 @@ class BrowserEngine:
             notes.append("No line matched --find; tabs or sections may hide it. Try a shorter word or click a tab.")
         refs_valid = self._refs_current(page, served)
         if not refs_valid:
+            env["refs_valid"] = False
             notes.append(core_common._hint("refs_moved", self.profile))
-        env["navigated"] = navigated or not refs_valid
-        env["refs_valid"] = refs_valid
-        env["new_tab"] = self._new_tab_info()
-        env["dialogs"] = self._take_dialogs()
-        env["downloads"] = self._downloads_seen()
+        if navigated or not refs_valid:
+            env["navigated"] = True
+        new_tab = self._new_tab_info()
+        if new_tab is not None:
+            env["new_tab"] = new_tab
+        dialogs = self._take_dialogs()
+        if dialogs:
+            env["dialogs"] = dialogs
+        downloads = self._downloads_seen()
+        if downloads:
+            env["downloads"] = downloads
         if extra:
             env.update(extra)
         if notes:
             env["note"] = " ".join(notes)
-        env["untrusted"] = core_common.UNTRUSTED_KEYS
-        env["snapshot"] = lines
+        env["snapshot"] = "\n".join(lines)
+        return env
+
+    def brief_envelope(self, page: Any, *, navigated: bool = False, requested_host: str | None = None,
+                       extra: dict[str, Any] | None = None, loading: Sequence[str] = ()) -> dict[str, Any]:
+        """Compact metadata-only envelope used by --no-snapshot; preserves sign-in, allowlist, dialog, and download signals."""
+        env = self._base_fields(page)
+        notes = []
+        if loading:
+            env["frames_loading"] = [core_common.sanitize_text(l, 80) for l in loading]
+            notes.append(core_common._hint("frames_loading", self.profile))
+        reasons = self._sign_in_reasons(page, requested_host)
+        if reasons:
+            env["sign_in_suspected"] = True
+            env["sign_in_reasons"] = reasons
+            notes.append(core_common._hint("sign_in", self.profile))
+        if self._off_allowlist(page):
+            env["off_allowlist"] = True
+            notes.append(core_common._hint("off_allowlist", self.profile))
+        served = self.served.get(page)
+        refs_valid = served is not None and self._refs_current(page, served)
+        if navigated or not refs_valid:
+            env["refs_valid"] = False
+        if navigated:
+            env["navigated"] = True
+        new_tab = self._new_tab_info()
+        if new_tab is not None:
+            env["new_tab"] = new_tab
+        dialogs = self._take_dialogs()
+        if dialogs:
+            env["dialogs"] = dialogs
+        downloads = self._downloads_seen()
+        if downloads:
+            env["downloads"] = downloads
+        if extra:
+            env.update(extra)
+        if notes:
+            env["note"] = " ".join(notes)
         return env
 
     def act_envelope(self, page: Any, action: str, target_line: str | None, before: Sequence[str] | None, *,
                      navigated: bool, loading: Sequence[str], value_after: Any = None, max_bytes: int = core_common.DEFAULT_MAX_BYTES,
-                     force_full: bool = False, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+                     force_full: bool = False, no_snapshot: bool = False, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        if no_snapshot:
+            env = self.brief_envelope(page, navigated=navigated, loading=loading, extra=extra)
+            env = {"ok": True, "action": action, "target_line": target_line, **env}
+            if value_after is not None:
+                env["value_after"] = value_after
+            return env
         dialogs_pending = self.dialog_log
         if navigated or force_full or dialogs_pending:
             env = self.snap_envelope(page, navigated=navigated, loading=loading, max_bytes=max_bytes)
@@ -1032,21 +1154,34 @@ class BrowserEngine:
         served = self._serve_snapshot(page)
         changes = core_snapshots.diff_lines(before, served.lines)
         count_cut = any(len(lines) > core_common.CHANGES_CAP for lines in changes.values())
-        added, cut_a = core_snapshots.budget_lines(changes["added"][:core_common.CHANGES_CAP], max_bytes // 2)
-        removed, cut_r = core_snapshots.budget_lines(changes["removed"][:core_common.CHANGES_CAP], max_bytes // 2)
+        non_empty = [key for key in ("added", "changed", "removed") if changes.get(key)]
+        per_bucket = max(500, max_bytes // max(1, len(non_empty)))
+        change_dict: dict[str, list[str]] = {}
+        byte_cut = False
+        for key in non_empty:
+            bucket, cut = core_snapshots.budget_lines(changes[key][:core_common.CHANGES_CAP], per_bucket)
+            byte_cut = byte_cut or cut
+            if bucket:
+                change_dict[key] = bucket
         env: dict[str, Any] = {"ok": True, "action": action, "target_line": target_line}
         env.update(self._base_fields(page))
         if value_after is not None:
             env["value_after"] = value_after
         # A frame that navigated while the diff's snapshot was taken leaves its refs stale: say so, never claim them valid.
         refs_valid = self._refs_current(page, served)
-        env["navigated"] = not refs_valid
-        env["new_tab"] = self._new_tab_info()
-        env["dialogs"] = []
-        env["downloads"] = self._downloads_seen()
-        env["truncated"] = count_cut or cut_a or cut_r
-        env["changes"] = {"added": added, "removed": removed}
-        env["refs_valid"] = refs_valid
+        if not refs_valid:
+            env["navigated"] = True
+            env["refs_valid"] = False
+        new_tab = self._new_tab_info()
+        if new_tab is not None:
+            env["new_tab"] = new_tab
+        downloads = self._downloads_seen()
+        if downloads:
+            env["downloads"] = downloads
+        if count_cut or byte_cut:
+            env["truncated"] = True
+        if change_dict:
+            env["changes"] = change_dict
         if loading:
             env["frames_loading"] = [core_common.sanitize_text(l, 80) for l in loading]
         notes = [] if refs_valid else [core_common._hint("refs_moved", self.profile)]
@@ -1057,7 +1192,6 @@ class BrowserEngine:
             env["note"] = " ".join(notes)
         if extra:
             env.update(extra)
-        env["untrusted"] = core_common.UNTRUSTED_KEYS
         return env
 
     def _new_tab_info(self) -> dict[str, Any] | None:
@@ -1150,7 +1284,9 @@ class BrowserEngine:
 
     def _before_lines(self, page: Any) -> list[str] | None:
         served = self.served.get(page)
-        return list(served.lines) if served else None
+        if served is None or served.baseline_lines is None:
+            return None
+        return list(served.baseline_lines)
 
     def _value_of(self, locator: Any, masked: bool) -> Any:
         if masked:
@@ -1182,7 +1318,9 @@ class BrowserEngine:
         try:
             result = handler(args, timeout)
             result["contract_version"] = core_common.CONTRACT_VERSION
-            result["observed"] = {k: self.telemetry[k] - v for k, v in observed_before.items()}
+            observed = {k: self.telemetry[k] - v for k, v in observed_before.items() if self.telemetry[k] - v > 0}
+            if observed:
+                result["observed"] = observed
             # An api reply describes the HTTP exchange; a page dialog stays queued for the next page command.
             if cmd not in policy.CONTROL and cmd != "api":
                 self._annotate_dialogs(result)
@@ -1270,7 +1408,10 @@ class BrowserEngine:
         self._navigate(page, "goto", lambda: page.goto(url, wait_until=args.get("wait") or "load", timeout=ms), timeout, target_url=url)
         loading = self._settle(page)
         host = (urllib.parse.urlsplit(url).hostname or "").lower() or None
-        return self.snap_envelope(page, navigated=True, requested_host=host, loading=loading, max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
+        if args.get("no_snapshot"):
+            return self.brief_envelope(page, navigated=True, requested_host=host, loading=loading)
+        return self.snap_envelope(page, find=args.get("find"), navigated=True, requested_host=host, loading=loading,
+                                  max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
 
     def h_bookmark_current(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         return bookmarks.BookmarkStore(self.paths).add(args["bookmark_name"], self.target_page(args).url,
@@ -1279,7 +1420,8 @@ class BrowserEngine:
     def h_snapshot(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         page = self.target_page(args)
         return self.snap_envelope(page, full=bool(args.get("full")), find=args.get("find"), scope=args.get("ref"),
-                                  max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
+                                  max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES,
+                                  exclude_chrome=bool(args.get("exclude_chrome")), viewport=bool(args.get("viewport")))
 
     def _do_action(self, args: dict[str, Any], timeout: float, action: str,
                    run: Callable[[Any, Any, Callable[[], int], Callable[[], int]], Any], *,
@@ -1354,6 +1496,13 @@ class BrowserEngine:
             self._check_blocks()
             raise self._classify(exc, action) from exc
         self._check_blocks()
+        if args.get("_skip_envelope"):
+            navigated = self._navigated_since(nav_before, page)
+            value_after = self._value_of(locator, masked) if (value and locator is not None) else None
+            out: dict[str, Any] = {"ok": True, "action": action, "navigated": navigated}
+            if value_after is not None:
+                out["value_after"] = value_after
+            return out
         settle_deadline = core_common._now() + 3.0
         if deadline is not None:
             settle_deadline = min(settle_deadline, deadline)
@@ -1380,7 +1529,7 @@ class BrowserEngine:
             value_after = self._value_of(locator, masked) if (value and locator is not None) else None
             result = self.act_envelope(page, action, target_line, before_lines, navigated=navigated, loading=loading,
                                        value_after=value_after, max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES,
-                                       force_full=bool(args.get("snapshot")))
+                                       force_full=bool(args.get("snapshot")), no_snapshot=bool(args.get("no_snapshot")))
             if deadline is not None:
                 action_timeout_ms()
             new_tab = result.get("new_tab") or new_tab
@@ -1532,7 +1681,10 @@ class BrowserEngine:
         text = core_common.strip_invisible("\n\n".join(chunks))
         truncated = max_chars is not None and len(text) > max_chars
         env = self._base_fields(page)
-        env.update({"chars": len(text), "truncated": truncated, "untrusted": core_common.UNTRUSTED_KEYS, "text": text[:max_chars] if max_chars is not None else text})
+        env["chars"] = len(text)
+        if truncated:
+            env["truncated"] = True
+        env["text"] = text[:max_chars] if max_chars is not None else text
         return env
 
     def h_value(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -1540,7 +1692,7 @@ class BrowserEngine:
         loc = self.resolve(page, args.get("target") or "")
         masked = self._is_secret(page, loc)
         env = self._base_fields(page)
-        env.update({"target": core_snapshots.normalize_target(args.get("target") or ""), "masked": masked, "value": self._value_of(loc, masked), "untrusted": core_common.UNTRUSTED_KEYS})
+        env.update({"target": core_snapshots.normalize_target(args.get("target") or ""), "masked": masked, "value": self._value_of(loc, masked)})
         return env
 
     def h_wait(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -1619,11 +1771,18 @@ class BrowserEngine:
             except Exception:  # noqa: BLE001
                 core_common._sleep(0.5)
             self.last_activity = core_common._now()
+        if args.get("_skip_envelope"):
+            out: dict[str, Any] = {"ok": True, "waited_s": round(core_common._now() - started, 1), "satisfied": satisfied}
+            if "gone" in conditions:
+                out["gone_seen"] = gone_seen
+            return out
         loading = self._settle(page, cap=2.0)
         extra = {"waited_s": round(core_common._now() - started, 1), "satisfied": satisfied}
         if "gone" in conditions:
             extra["gone_seen"] = gone_seen
-        return self.snap_envelope(page, loading=loading, extra=extra,
+        if args.get("no_snapshot"):
+            return self.brief_envelope(page, loading=loading, extra=extra)
+        return self.snap_envelope(page, find=args.get("find"), loading=loading, extra=extra,
                                   max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
 
     def _signed_in(self, page: Any, host: str) -> bool:
@@ -1697,18 +1856,24 @@ class BrowserEngine:
         ms = self._timeout_ms(timeout)
         self._navigate(page, "back", lambda: page.go_back(timeout=ms, wait_until="load"), timeout)
         loading = self._settle(page)
-        return self.snap_envelope(page, navigated=True, loading=loading, max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
+        if args.get("no_snapshot"):
+            return self.brief_envelope(page, navigated=True, loading=loading)
+        return self.snap_envelope(page, find=args.get("find"), navigated=True, loading=loading,
+                                  max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
 
     def h_reload(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         page = self.target_page(args)
         ms = self._timeout_ms(timeout)
         self._navigate(page, "reload", lambda: page.reload(timeout=ms, wait_until="load"), timeout)
         loading = self._settle(page)
-        return self.snap_envelope(page, navigated=True, loading=loading, max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
+        if args.get("no_snapshot"):
+            return self.brief_envelope(page, navigated=True, loading=loading)
+        return self.snap_envelope(page, find=args.get("find"), navigated=True, loading=loading,
+                                  max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
 
     def h_tabs(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         return {"profile": self.profile, "current": self._tab_index(self.current), "current_id": self._tab_id(self.current),
-                "tabs": self._tabs(), "untrusted": core_common.UNTRUSTED_KEYS}
+                "tabs": self._tabs()}
 
     def h_tab(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         raw = args.get("index") if args.get("index") is not None else args.get("tab")
@@ -1733,7 +1898,9 @@ class BrowserEngine:
                 pass  # focus is reserved for needs-human handoffs
             except Exception:  # noqa: BLE001
                 pass
-        return self.snap_envelope(page, max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
+        if args.get("no_snapshot"):
+            return self.brief_envelope(page)
+        return self.snap_envelope(page, find=args.get("find"), max_bytes=args.get("max_bytes") or core_common.DEFAULT_MAX_BYTES)
 
     def h_downloads(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         out = []
@@ -1800,7 +1967,7 @@ class BrowserEngine:
         except RecursionError:
             value = "eval value nested too deeply to return."
         env = self._base_fields(page)
-        env.update({"value": value, "untrusted": core_common.UNTRUSTED_KEYS})
+        env["value"] = value
         return env
 
     # -- serve loop ----------------------------------------------------------------------

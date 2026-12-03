@@ -15,7 +15,7 @@ from typing import Any
 from . import common, diagnostics, evidence, policy
 
 STOP_TAB_WAIT = 2.0  # seconds stop waits at least, per tab, for it to close or to answer its beforeunload
-ACTION_DEADLINE_COMMANDS = frozenset({"click", "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll", "upload", "fill-form"})
+ACTION_DEADLINE_COMMANDS = frozenset({"click", "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll", "upload", "fill-form", "batch"})
 # Verbs that still run when the current tab changed unseen (OperatingMixin._check_tab_change): snapshot shows the new
 # tab, tab picks one, tabs and downloads list, and check works in a page of its own. `goto --new-tab` and control verbs
 # run too.
@@ -636,7 +636,7 @@ class OperatingMixin:
             return self._poll(args)
         if cmd == "commit":
             cmd = str(args.pop("operation", ""))
-            if cmd not in {"click", "fill", "type", "press", "select", "check", "uncheck", "upload", "fill-form", "api", "run", "journal", "state"}:
+            if cmd not in {"click", "fill", "type", "press", "select", "check", "uncheck", "upload", "fill-form", "batch", "api", "run", "journal", "state"}:
                 raise common._tag(ValueError("Unsupported commit operation."), common.ERR_USAGE)
             args["_commit"] = True
         trace_requested = args.get("trace", False)
@@ -727,7 +727,12 @@ class OperatingMixin:
                 if recorder is not None:
                     self.jobs[command_id]["diagnostics_recorder"] = recorder
             result.update(command_id=command_id, session_id=sid, contract_version=common.CONTRACT_VERSION)
-            result["observed"] = {k: self.session_counts.get(sid, {}).get(k, 0) - v for k, v in before.items()}
+            observed = {k: self.session_counts.get(sid, {}).get(k, 0) - v for k, v in before.items()
+                        if self.session_counts.get(sid, {}).get(k, 0) - v > 0}
+            if observed:
+                result["observed"] = observed
+            else:
+                result.pop("observed", None)
             after_page = self.target_page(args) if args.get("tab") is not None and self.pages else self.current
             if args.get("_commit") and after_page and cmd not in {"journal", "state"}:
                 screenshots.append(self._capture(command_id, "after", after_page))
@@ -752,8 +757,12 @@ class OperatingMixin:
             if record_receipt:
                 self.journal.finish(command_id, status, {**result, "pending": False} if needs_human else result)
             if recorder is not None:
-                result["diagnostics"] = recorder.summary()
-                self._mark_diagnostics_untrusted(result)
+                summary = recorder.summary()
+                if summary["event_count"] > 0 or summary["dropped"] > 0:
+                    result["diagnostics"] = summary
+                    self._mark_diagnostics_untrusted(result)
+                else:
+                    result.pop("diagnostics", None)
             if "snapshot" in result:
                 result["snapshot"] = result.pop("snapshot")
             return result
@@ -770,6 +779,8 @@ class OperatingMixin:
                 outcome = {
                     "error_class": getattr(exc, "error_class", "daemon"), "executed": executed, "screenshots": screenshots,
                     "completed_fields": (getattr(exc, "details", None) or {}).get("completed_fields", [])}
+                if "completed_steps" in (getattr(exc, "details", None) or {}):
+                    outcome["completed_steps"] = exc.details["completed_steps"]
                 if recorder is not None:
                     outcome["diagnostics"] = recorder.as_dict()
                 if trace_file:
@@ -780,7 +791,9 @@ class OperatingMixin:
             details = dict(getattr(exc, "details", None) or {})
             details["executed"] = executed
             if recorder is not None:
-                details["diagnostics"] = recorder.summary()
+                summary = recorder.summary()
+                if summary["event_count"] > 0 or summary["dropped"] > 0:
+                    details["diagnostics"] = summary
             if trace_file:
                 details["trace_file"] = trace_file
             if trace_error:
@@ -810,6 +823,7 @@ class OperatingMixin:
         active = self._active_diagnostics
         self.jobs[command_id] = {"session": self.session_id, "page": self.target_page(args), "conditions": conditions, "executed": False,
                                 "started": started, "deadline": args.get("_deadline", started + timeout), "max_bytes": args.get("max_bytes"),
+                                "no_snapshot": bool(args.get("no_snapshot")), "find": args.get("find"),
                                 "diagnostics_recorder": active[2] if active and active[0] == self.session_id else None}
         return self._poll({"command_id": command_id})
 
@@ -830,7 +844,12 @@ class OperatingMixin:
             if isinstance(recorder, diagnostics.CommandDiagnostics):
                 reply["diagnostics"] = recorder.as_dict()
             if "before_counts" in job:
-                reply["observed"] = {k: self.session_counts.get(self.session_id, {}).get(k, 0) - v for k, v in job["before_counts"].items()}
+                observed = {k: self.session_counts.get(self.session_id, {}).get(k, 0) - v for k, v in job["before_counts"].items()
+                            if self.session_counts.get(self.session_id, {}).get(k, 0) - v > 0}
+                if observed:
+                    reply["observed"] = observed
+                else:
+                    reply.pop("observed", None)
                 if command_id in self.jobs:
                     self.jobs[command_id]["before_counts"] = job["before_counts"]
                     if isinstance(recorder, diagnostics.CommandDiagnostics):
@@ -838,8 +857,12 @@ class OperatingMixin:
                 else:
                     self.journal.finish(command_id, "unknown" if reply.get("write_outcome") == "unknown" else "completed", reply)
             if isinstance(recorder, diagnostics.CommandDiagnostics):
-                reply["diagnostics"] = recorder.summary()
-                self._mark_diagnostics_untrusted(reply)
+                summary = recorder.summary()
+                if summary["event_count"] > 0 or summary["dropped"] > 0:
+                    reply["diagnostics"] = summary
+                    self._mark_diagnostics_untrusted(reply)
+                else:
+                    reply.pop("diagnostics", None)
             return reply
         except Exception as exc:
             removed = self.jobs.pop(command_id, None)
@@ -857,7 +880,9 @@ class OperatingMixin:
             details = dict(getattr(exc, "details", None) or {})
             details.update(command_id=command_id, executed=executed, receipt="state --command " + command_id)
             if isinstance(recorder, diagnostics.CommandDiagnostics):
-                details["diagnostics"] = recorder.summary()
+                summary = recorder.summary()
+                if summary["event_count"] > 0 or summary["dropped"] > 0:
+                    details["diagnostics"] = summary
             exc.details = details
             raise
         finally:
@@ -911,7 +936,11 @@ class OperatingMixin:
         result = {"command_id": command_id, "session_id": self.session_id, "contract_version": common.CONTRACT_VERSION}
         if len(satisfied) == len(job["conditions"]):
             loading = self._settle(page, cap=2.0)
-            result.update(self.snap_envelope(page, loading=loading, max_bytes=job.get("max_bytes") or common.DEFAULT_MAX_BYTES))
+            if job.get("no_snapshot"):
+                result.update(self.brief_envelope(page, loading=loading))
+            else:
+                result.update(self.snap_envelope(page, find=job.get("find"), loading=loading,
+                                                 max_bytes=job.get("max_bytes") or common.DEFAULT_MAX_BYTES))
             result.update(pending=False, satisfied=satisfied, waited_s=round(common._now() - job["started"], 2))
             if "gone" in job["conditions"]:
                 # False: the target was never visible during this wait. It may have gone before the wait began, or the

@@ -1215,7 +1215,7 @@ def test_doctor_does_not_call_a_teardown_clean_when_the_process_list_cannot_be_r
     monkeypatch.setattr(core_session, "start_session", lambda paths, ns, timeout: {"browser_version": "test", "launcher": "fake"})
     monkeypatch.setattr(core_session, "_require_running", lambda paths, verb: {"pid": 0})
     monkeypatch.setattr(core_session, "_request", lambda s, command, args, timeout: (
-        {"snapshot": ['- button "ok" [ref=e1]', '- button "inner" [ref=f1e1]']} if command == "goto" else {}))
+        {"snapshot": 'button "ok" @e1\nbutton "inner" @f1e1'} if command == "goto" else {}))
     monkeypatch.setattr(core_common, "_pid_alive", lambda pid: False)
     checks: list[dict[str, Any]] = []
 

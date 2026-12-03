@@ -87,9 +87,11 @@ def policy_browser(request: pytest.FixtureRequest):
 
 
 def _ref(reply: dict[str, Any], pattern: str) -> str:
-    for line in reply.get("snapshot") or []:
+    snap = reply.get("snapshot") or ""
+    lines = snap.splitlines() if isinstance(snap, str) else list(snap)
+    for line in lines:
         if re.search(pattern, line):
-            found = re.search(r"\[ref=([^\]]+)\]", line)
+            found = re.search(r"@((?:f\d+)?e\d+)\b", line)
             assert found, line
             return found.group(1)
     raise AssertionError(f"no line matches {pattern!r} in {reply.get('snapshot')}")

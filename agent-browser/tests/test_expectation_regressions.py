@@ -203,7 +203,7 @@ def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_d
     assert button.calls == [("click", "left")]
     assert completed["command_id"] == pending["command_id"]
     assert completed["executed"] is True
-    assert completed["refs_valid"] is True
+    assert completed.get("refs_valid", True) is True
     assert completed["navigated"] is True
     assert all(item["passed"] for item in completed["expectations"] if item["kind"] != "persisted")
 
@@ -213,7 +213,7 @@ def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_d
     assert done["command_id"] == pending["command_id"]
     assert reloads == [1]
     assert button.calls == [("click", "left")]
-    assert done["refs_valid"] is True
+    assert done.get("refs_valid", True) is True
     assert "target_line" not in done and "changes" not in done and "value_after" not in done
     assert all(item["passed"] for item in done["expectations"])
 

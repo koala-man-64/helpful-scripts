@@ -56,7 +56,7 @@ def test_semantic_ambiguity_candidates_never_carry_a_typed_value_or_a_forged_ref
 
     candidates = exc.value.details["candidates"]
     assert [item["ref"] for item in candidates] == ["e90", "e93"]  # the element's own ref, not [ref=] text in its name
-    assert [item["description"] for item in candidates] == ['- button "Pw: ***"', '- button "Pay [ref=e4]"']
+    assert [item["description"] for item in candidates] == ['button "Pw: ***"', 'button "Pay [ref=e4]"']
     assert "SECRETAAAA" not in str(candidates)
 
 

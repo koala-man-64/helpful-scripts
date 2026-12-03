@@ -204,9 +204,11 @@ def ensure_running(cli: Cli) -> None:
 
 
 def _ref(env: dict, pattern: str) -> str:
-    for line in env.get("snapshot") or []:
+    snap = env.get("snapshot") or ""
+    lines = snap.splitlines() if isinstance(snap, str) else list(snap)
+    for line in lines:
         if re.search(pattern, line):
-            match = re.search(r"\[ref=([^\]]+)\]", line)
+            match = re.search(r"@((?:f\d+)?e\d+)\b", line)
             assert match, line
             return match.group(1)
     raise AssertionError(f"no line matches {pattern!r} in {env.get('snapshot')}")
@@ -257,7 +259,7 @@ def test_expectations_report_success_and_failure_without_replaying_click(cli: Cl
     success = cli.ok("click", "--role", "button", "--name", "Save", "--expect", "response:POST **/save:2xx", "--timeout", "5",
                      "--session", session)
     assert success["expectations"] == [{"kind": "response", "passed": True}]
-    assert success["refs_valid"] is True
+    assert success.get("refs_valid", True) is True
     assert site.server.save_calls == 1
 
     # --timeout is the click's budget as well as the expectation's deadline: 3 s outlasts the 1.2 s click stall seen
@@ -349,10 +351,11 @@ def test_table_returns_clickable_iframe_row_refs(cli: Cli, site: _Site) -> None:
     row_ref = result["rows"][0]["ref"]
     assert re.fullmatch(r"f\d+e\d+", row_ref), row_ref
     current_snapshot = cli.ok("snapshot", "--full", "--session", session)
-    row_lines = [line for line in current_snapshot.get("snapshot", [])
-                 if re.search(r"^\s*- row(?: |\[|:)", line) and f"[ref={row_ref}]" in line]
+    snap_lines = (current_snapshot.get("snapshot") or "").splitlines()
+    row_lines = [line for line in snap_lines
+                 if re.search(r"^\s*row(?: |\[|:|@)", line) and f"@{row_ref}" in line]
     assert row_lines, current_snapshot.get("snapshot")
-    current_row_ref = re.search(r"\[ref=([^\]]+)\]", row_lines[0]).group(1)
+    current_row_ref = re.search(r"@((?:f\d+)?e\d+)\b", row_lines[0]).group(1)
     assert current_row_ref == row_ref, {"table_ref": row_ref, "snapshot_row": row_lines[0]}
     ref_probe = cli.ok("eval", "el => JSON.stringify({tag:el.tagName,text:el.innerText,rect:el.getBoundingClientRect().toJSON(),display:getComputedStyle(el).display,visibility:getComputedStyle(el).visibility,html:el.outerHTML.slice(0,500)})",
                        "--ref", row_ref, "--session", session)

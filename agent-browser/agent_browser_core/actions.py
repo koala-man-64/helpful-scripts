@@ -262,7 +262,8 @@ class VerifiedActionsMixin:
                 if remaining <= 0: raise common._tag(RuntimeError("Form deadline expired."), common.ERR_TIMEOUT)
                 operation = field.get("operation", "fill")
                 options = {"target": field["target"], "text": field.get("value"), "enter": False, "tab": tab_id,
-                           "values": field.get("value") if isinstance(field.get("value"), list) else [field.get("value")]}
+                           "values": field.get("value") if isinstance(field.get("value"), list) else [field.get("value")],
+                           "_skip_envelope": True}
                 getattr(self, "h_" + operation)(options, remaining)
                 completed.append(index)
                 if page not in self.pages:
@@ -273,6 +274,113 @@ class VerifiedActionsMixin:
             exc.details = details
             raise
         return {"ok": True, "action": "fill-form", "effect": "value_set", "completed_fields": completed, "tab": self._tab_index(page), "tab_id": self._tab_id(page)}
+
+    BATCH_OPS = frozenset({"click", "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll", "wait"})
+    BATCH_STEP_KEYS = frozenset({
+        "op", "operation", "target", "text", "value", "values", "key", "double", "right",
+        "delay", "append", "enter", "down", "up",
+        "url_contains", "ref", "selector", "gone", "text_gone", "signed_in", "seconds",
+    })
+    BATCH_WAIT_KEYS = ("url_contains", "text", "ref", "selector", "gone", "text_gone", "signed_in", "seconds")
+
+    def h_batch(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
+        deadline = args.get("_deadline", common._now() + timeout)
+        page = self.target_page(args)
+        tab_id = self._tab_id(page)
+        steps = args.get("steps")
+        if isinstance(steps, dict) and set(steps) == {"steps"}:
+            steps = steps["steps"]
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 25:
+            raise common._tag(ValueError("Batch must be a list of 1 to 25 steps."), common.ERR_VALIDATION)
+        normalized: list[tuple[str, dict[str, Any]]] = []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise common._tag(ValueError(f"Batch step {idx} must be an object."), common.ERR_VALIDATION)
+            extra_keys = set(step) - self.BATCH_STEP_KEYS
+            if extra_keys:
+                raise common._tag(ValueError(f"Batch step {idx} has unsupported keys: {', '.join(sorted(extra_keys))}."), common.ERR_VALIDATION)
+            if "op" in step and "operation" in step and step["op"] != step["operation"]:
+                raise common._tag(ValueError(f"Batch step {idx} has conflicting op and operation."), common.ERR_VALIDATION)
+            op = step.get("op") if "op" in step else step.get("operation")
+            if not isinstance(op, str) or op not in self.BATCH_OPS:
+                raise common._tag(ValueError(f"Batch step {idx} has unsupported operation {op!r}."), common.ERR_USAGE)
+            if "enter" in step and not isinstance(step["enter"], bool):
+                raise common._tag(ValueError(f"Batch step {idx}: enter must be a boolean."), common.ERR_VALIDATION)
+            opts: dict[str, Any] = {"tab": tab_id, "_skip_envelope": True, "_deadline": deadline}
+            if op == "click":
+                if not step.get("target"):
+                    raise common._tag(ValueError(f"Batch step {idx}: click requires target."), common.ERR_VALIDATION)
+                opts.update(target=step["target"], double=bool(step.get("double", False)), right=bool(step.get("right", False)))
+            elif op in {"fill", "type"}:
+                if not step.get("target"):
+                    raise common._tag(ValueError(f"Batch step {idx}: {op} requires target."), common.ERR_VALIDATION)
+                val = step["text"] if "text" in step else step.get("value")
+                if not isinstance(val, str):
+                    raise common._tag(ValueError(f"Batch step {idx}: {op} requires string text/value."), common.ERR_VALIDATION)
+                opts.update(target=step["target"], text=val, enter=bool(step.get("enter", False)))
+                if op == "type":
+                    opts.update(delay=int(step.get("delay", 30)), append=bool(step.get("append", False)))
+            elif op == "press":
+                key = step.get("key")
+                if not isinstance(key, str) or not key:
+                    raise common._tag(ValueError(f"Batch step {idx}: press requires key."), common.ERR_VALIDATION)
+                opts.update(key=key, target=step.get("target"))
+            elif op == "select":
+                if not step.get("target"):
+                    raise common._tag(ValueError(f"Batch step {idx}: select requires target."), common.ERR_VALIDATION)
+                raw_vals = step["values"] if "values" in step else step.get("value")
+                if isinstance(raw_vals, str):
+                    vals = [raw_vals]
+                elif isinstance(raw_vals, list) and raw_vals and all(isinstance(v, str) for v in raw_vals):
+                    vals = list(raw_vals)
+                else:
+                    raise common._tag(ValueError(f"Batch step {idx}: select requires string or string list values."), common.ERR_VALIDATION)
+                opts.update(target=step["target"], values=vals)
+            elif op in {"check", "uncheck", "hover"}:
+                if not step.get("target"):
+                    raise common._tag(ValueError(f"Batch step {idx}: {op} requires target."), common.ERR_VALIDATION)
+                opts["target"] = step["target"]
+            elif op == "scroll":
+                opts.update(target=step.get("target"), down=int(step.get("down") or 0), up=int(step.get("up") or 0))
+            elif op == "wait":
+                conds = {k: step.get(k) for k in self.BATCH_WAIT_KEYS if step.get(k) not in (None, "", 0)}
+                if not conds:
+                    raise common._tag(ValueError(f"Batch step {idx}: wait requires at least one condition."), common.ERR_VALIDATION)
+                opts.update(conds)
+            normalized.append((op, opts))
+
+        before_lines = self._before_lines(page)
+        nav_before = self._nav_signature(page)
+        completed: list[int] = []
+        last_value: Any = None
+        try:
+            for idx, (op, opts) in enumerate(normalized):
+                if page not in self.pages:
+                    raise common._tag(RuntimeError("The batch tab closed; remaining steps were not executed."), common.ERR_BROWSER_CLOSED)
+                remaining = deadline - common._now()
+                if remaining <= 0:
+                    raise common._tag(RuntimeError("Batch deadline expired."), common.ERR_TIMEOUT)
+                step_result = getattr(self, "h_" + op)(opts, remaining)
+                if isinstance(step_result, dict) and "value_after" in step_result:
+                    last_value = step_result["value_after"]
+                completed.append(idx)
+                if page not in self.pages:
+                    raise common._tag(RuntimeError("The batch tab closed; remaining steps were not executed."), common.ERR_BROWSER_CLOSED)
+        except Exception as exc:
+            details = dict(getattr(exc, "details", None) or {})
+            details.update(completed_steps=completed, executed=bool(completed) or self.action_attempted)
+            exc.details = details
+            raise
+
+        remaining = deadline - common._now()
+        loading = self._settle(page, cap=min(3.0, max(0.1, remaining))) if remaining > 0 else []
+        navigated = self._navigated_since(nav_before, page)
+        return self.act_envelope(
+            page, "batch", None, before_lines, navigated=navigated, loading=loading,
+            value_after=last_value, max_bytes=args.get("max_bytes") or common.DEFAULT_MAX_BYTES,
+            force_full=bool(args.get("snapshot")), no_snapshot=bool(args.get("no_snapshot")),
+            extra={"completed_steps": completed},
+        )
 
     def _cleanup_expectation_watches(self, specs: list[dict[str, Any]]) -> None:
         """Release external watchers; safe for explicit completion and runtime abort cleanup alike."""

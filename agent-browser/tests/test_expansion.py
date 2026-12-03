@@ -14,7 +14,7 @@ def test_full_encoded_reply_is_bounded_and_recoverable():
     assert len((encoded + "\n").encode("utf-8")) <= core_common.STDOUT_BUDGET
     assert "\n" not in encoded
     receipt = json.loads(encoded)
-    assert receipt["contract_version"] == 1 and receipt["truncated"]
+    assert receipt["contract_version"] == core_common.CONTRACT_VERSION and receipt["truncated"]
     # A later output must not invalidate this paging ID.
     core_cli._json_line({"value": "other" * 10000})
     offset, chunks = 0, []
@@ -46,4 +46,4 @@ def test_telemetry_distinguishes_network_and_http_failures(make_daemon):
     assert daemon.telemetry["http_errors"] == 1
     assert daemon.telemetry["failed_requests"] == 1
     result = daemon.dispatch("ping", {}, 1)
-    assert result["observed"]["http_errors"] == 0
+    assert "observed" not in result  # zero-count observed telemetry is omitted in v2
