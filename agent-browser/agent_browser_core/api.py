@@ -14,7 +14,7 @@ SAFE_HEADERS = frozenset({"accept", "content-type", "if-match", "if-none-match",
 
 
 def body_headers(content_type: str | None = None) -> dict[str, str]:
-    """Headers for a request with a file body. CLI --json-file and MCP browser_commit both send exactly these."""
+    """Headers for a request with a file body."""
     if content_type is not None and (not content_type.strip() or any(ord(c) < 32 or ord(c) == 127 for c in content_type)):
         raise common._tag(ValueError("content_type must be a non-empty single-line header value."), common.ERR_VALIDATION)
     return {"Accept": "application/json", "Content-Type": content_type or "application/json"}
@@ -289,6 +289,71 @@ def scrub_body(data: bytes, known: Iterable[str] | None, headers: dict[str, str]
     return {"body": WITHHELD[reason], "body_withheld": reason, "headers": {}}
 
 
+def _parse_fields(raw: Any) -> list[list[str]]:
+    """Parse --fields paths (comma-separated or list of dot-paths) into validated segment lists."""
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    elif isinstance(raw, list) and all(isinstance(v, str) for v in raw):
+        items = [part.strip() for entry in raw for part in entry.split(",")]
+    else:
+        raise common._tag(ValueError("--fields must be a comma-separated string or list of dot-paths."), common.ERR_VALIDATION)
+    items = [item for item in items if item]
+    if not items or len(items) > 50:
+        raise common._tag(ValueError("--fields must specify between 1 and 50 field paths."), common.ERR_VALIDATION)
+    paths: list[list[str]] = []
+    for item in items:
+        segments = item.split(".")
+        if any(not seg or not seg.strip() for seg in segments):
+            raise common._tag(ValueError(f"Invalid --fields path {item!r}."), common.ERR_VALIDATION)
+        paths.append(segments)
+    return paths
+
+
+def _project_tree(paths: list[list[str]]) -> dict[str, Any]:
+    tree: dict[str, Any] = {}
+    for segments in paths:
+        node = tree
+        for idx, seg in enumerate(segments):
+            if idx == len(segments) - 1:
+                node[seg] = True
+            else:
+                if node.get(seg) is True:
+                    break  # broader parent path already keeps the whole subtree
+                node = node.setdefault(seg, {})
+    return tree
+
+
+def _apply_projection(value: Any, tree: dict[str, Any]) -> Any:
+    if isinstance(value, list):
+        return [_apply_projection(item, tree) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out: dict[str, Any] = {}
+    for key, spec in tree.items():
+        if key not in value:
+            continue
+        if spec is True:
+            out[key] = value[key]
+        else:
+            out[key] = _apply_projection(value[key], spec)
+    return out
+
+
+def _limit_items(body: Any, max_items: int) -> tuple[Any, int | None]:
+    if isinstance(body, list):
+        if len(body) > max_items:
+            return body[:max_items], len(body)
+        return body, None
+    if isinstance(body, dict):
+        list_keys = [k for k, v in body.items() if isinstance(v, list)]
+        if len(list_keys) == 1:
+            key = list_keys[0]
+            items = body[key]
+            if len(items) > max_items:
+                return {**body, key: items[:max_items]}, len(items)
+    return body, None
+
+
 class ApiMixin:
     def h_api(self, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         page = self.target_page(args)
@@ -308,6 +373,14 @@ class ApiMixin:
             raise common._tag(ValueError("API headers may only contain Accept, Content-Type, conditional headers and Range."), common.ERR_GUARDED)
         headers = dict(headers)
         inline = not args.get("save_response")
+        include_headers = bool(args.get("include_headers", False)) or not inline
+        parsed_fields = _parse_fields(args["fields"]) if args.get("fields") is not None else None
+        raw_max_items = args.get("max_items")
+        if raw_max_items is not None:
+            if isinstance(raw_max_items, bool) or not isinstance(raw_max_items, int) or raw_max_items < 1:
+                raise common._tag(ValueError("--max-items must be an integer >= 1."), common.ERR_VALIDATION)
+        if not inline and (parsed_fields is not None or raw_max_items is not None):
+            raise common._tag(ValueError("--fields and --max-items apply only to inline JSON responses."), common.ERR_USAGE)
         if inline and any(k.lower() == "range" for k in headers):
             raise common._tag(ValueError("Range needs a saved response (the Python bridge): an inline body is scrubbed whole, and a slice could end inside a token."),
                               common.ERR_GUARDED)
@@ -358,7 +431,9 @@ class ApiMixin:
                 recorder.finish_request(diagnostic_index, status=status, duration_ms=(common._now() - request_started) * 1000,
                                         failure="request_failed" if response is None else None)
             if response is not None: response.dispose()
-        result = {"status": status, "headers": response_headers, "url": common.redact_url(url), "effect": "request_completed"}
+        result: dict[str, Any] = {"status": status, "url": common.redact_url(url), "effect": "request_completed"}
+        if include_headers:
+            result["headers"] = response_headers
         notes = []
         if method not in {"GET", "HEAD"} and not 200 <= status < 300:
             result["write_outcome"] = "unknown"
@@ -384,12 +459,29 @@ class ApiMixin:
             # A response may replace or delete an outgoing cookie. Keep both snapshots, and withhold if either failed.
             known_after = self._known_values(session_keys, [url, page.url])
             known = None if known_before is None or known_after is None else [*known_before, *known_after]
-            result.update(scrub_body(data, known, response_headers))
+            scrubbed = scrub_body(data, known, response_headers if include_headers else {})
+            if not include_headers:
+                scrubbed.pop("headers", None)
+            result.update(scrubbed)
             if "body_withheld" in result:
                 notes.append(common._hint("api_body_withheld", self.profile))
+            elif not is_redirect(status) and not result.get("needs_human"):
+                if parsed_fields is not None:
+                    if isinstance(result.get("body"), (dict, list)):
+                        result["body"] = _apply_projection(result["body"], _project_tree(parsed_fields))
+                    else:
+                        notes.append("--fields applies only to JSON object or array bodies.")
+                if raw_max_items is not None:
+                    if isinstance(result.get("body"), (dict, list)):
+                        result["body"], total = _limit_items(result["body"], raw_max_items)
+                        if total is not None:
+                            result["truncated"] = True
+                            result["total_items"] = total
+                    else:
+                        notes.append("--max-items applies only to JSON array bodies.")
         if notes:
             result["note"] = " ".join(notes)
-        result["untrusted"] = ["body", "url", "headers"]
+        result["untrusted"] = ["body", "url", "headers"] if "headers" in result else ["body", "url"]
         return result
 
     def _session_keys(self, page: Any) -> list[str]:

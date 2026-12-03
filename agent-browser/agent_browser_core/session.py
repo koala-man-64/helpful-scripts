@@ -746,12 +746,13 @@ def _live_probe(checks: list[dict[str, Any]]) -> None:
         _check(checks, "live_boot", "ok", f"{started.get('browser_version')} via {started.get('launcher')}")
         session = _require_running(paths, "doctor")
         env = _request(session, "goto", {"url": 'data:text/html,<title>doctor</title><button id="b">ok</button><iframe name="gsft_main" srcdoc="<button>inner</button>"></iframe>'}, timeout=core_common.GOTO_TIMEOUT)
-        lines = env.get("snapshot") or []
-        has_main = any("[ref=e" in l for l in lines)
-        has_frame = any(re.search(r"\[ref=f\d+e", l) for l in lines)
+        snap = env.get("snapshot") or ""
+        lines = snap.splitlines() if isinstance(snap, str) else list(snap)
+        has_main = any(re.search(r"@e\d+\b", l) for l in lines)
+        has_frame = any(re.search(r"@f\d+e\d+\b", l) for l in lines)
         _check(checks, "live_snapshot", "ok" if has_main and has_frame else "fail", f"{len(lines)} lines; main refs {has_main}; frame refs {has_frame}",
                None if has_main and has_frame else "Playwright's ai snapshot did not produce refs; check the Playwright version.")
-        ref = next((re.search(r"\[ref=(e\d+)\]", l).group(1) for l in lines if 'button "ok"' in l), None)  # type: ignore[union-attr]
+        ref = next((m.group(1) for l in lines if 'button "ok"' in l and (m := re.search(r"@(e\d+)\b", l))), None)
         if ref:
             _request(session, "click", {"target": ref}, timeout=core_common.DEFAULT_TIMEOUT)
             _check(checks, "live_click", "ok", f"clicked {ref}")

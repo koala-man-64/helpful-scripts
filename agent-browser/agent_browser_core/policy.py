@@ -122,7 +122,11 @@ def authorize(config: dict[str, Any], command: str, args: dict[str, Any]) -> boo
         raise common._tag(ValueError("Human completion requires commit state --handoff ID --resolve."), common.ERR_GUARDED)
     if command == "journal" and args.get("clear") and not args.get("_commit"):
         raise common._tag(ValueError("Clearing evidence requires commit journal --clear."), common.ERR_GUARDED, hint=common._hint("commit_clear"))
-    committing = bool(args.get("_commit")) or command == "eval" or bool(args.get("enter")) or (command == "journal" and args.get("clear"))
+    batch_steps = args.get("steps")
+    if isinstance(batch_steps, dict) and set(batch_steps) == {"steps"}:
+        batch_steps = batch_steps["steps"]
+    batch_enter = command == "batch" and isinstance(batch_steps, list) and any(isinstance(s, dict) and bool(s.get("enter")) for s in batch_steps)
+    committing = bool(args.get("_commit")) or command == "eval" or bool(args.get("enter")) or batch_enter or (command == "journal" and args.get("clear"))
     if committing and level != "commit":
         raise _guarded(config, "This operation requires a commit profile.")
     paginating = command == "table" and bool(args.get("next"))

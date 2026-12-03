@@ -316,19 +316,19 @@ def test_max_rows_bounds_dom_cell_reads_and_keeps_returned_row_refs(tmp_path: Pa
 
 
 def test_plain_table_response_is_bounded_and_marks_row_overflow(tmp_path: Path) -> None:
-    page = [{"columns": ["ID"], "rows": [[str(index)] for index in range(tables.DEFAULT_ROWS + 1)]}]
+    page = [{"columns": ["ID"], "rows": [[str(index)] for index in range(tables.DEFAULT_INLINE_ROWS + 1)]}]
     engine = _Engine(tmp_path, page)
 
     result = tables.extract_table(engine, {"target": None, "_deadline": common._now() + 120}, 120)
 
-    assert len(result["rows"]) == tables.DEFAULT_ROWS
-    assert result["rows"][-1]["cells"] == [str(tables.DEFAULT_ROWS - 1)]
-    assert result["complete"] is False and result["truncated"] is True
+    assert len(result["rows"]) == tables.DEFAULT_INLINE_ROWS
+    assert result["rows"][-1]["cells"] == [str(tables.DEFAULT_INLINE_ROWS - 1)]
+    assert result["complete"] is False and result["truncated"] is True and result["more_rows"] is True
     assert result["stop_reason"] == "row_limit"
-    assert result["rows_scanned"] == tables.DEFAULT_ROWS
-    assert engine.page.cell_text_reads == tables.DEFAULT_ROWS
-    assert engine.page.row_checks == tables.DEFAULT_ROWS + 1
-    assert len(engine.table_rows[engine.page]) == tables.DEFAULT_ROWS
+    assert result["rows_scanned"] == tables.DEFAULT_INLINE_ROWS
+    assert engine.page.cell_text_reads == tables.DEFAULT_INLINE_ROWS
+    assert engine.page.row_checks == tables.DEFAULT_INLINE_ROWS + 1
+    assert len(engine.table_rows[engine.page]) == tables.DEFAULT_INLINE_ROWS
 
 
 def test_plain_table_byte_overflow_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

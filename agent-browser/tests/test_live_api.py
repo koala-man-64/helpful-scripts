@@ -137,7 +137,7 @@ def test_inline_api_masks_outgoing_and_rotated_http_only_cookies(cli, api_site):
     site, seen = api_site
     cli.ok("goto", f"{site.url}/home.html", "--session", "rotation")
     cli.ok("api", f"{site.url}/api-rotation-start", "--session", "rotation")
-    result = cli.ok("api", f"{site.url}/api-rotate", "--session", "rotation")
+    result = cli.ok("api", f"{site.url}/api-rotate", "--include-headers", "--session", "rotation")
     assert seen["rotation_outgoing"] is True
     assert result["body"] == {"previous": "***", "replacement": "***"}
     assert result["headers"]["x-diagnostic"] == "*** ***"

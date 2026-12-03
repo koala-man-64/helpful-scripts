@@ -20,7 +20,7 @@ def _poll(daemon: Any, pending: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# The cooperative wait every CLI and MCP call uses
+# The cooperative wait every CLI call uses
 
 
 def test_wait_gone_holds_while_the_ref_is_visible_and_ends_when_it_is_not(make_daemon: Any) -> None:

@@ -59,7 +59,9 @@ def test_frontmatter_names_the_tool_and_preapproves_bash() -> None:
 
 
 def test_skill_is_short_enough_for_a_small_model() -> None:
-    assert len(_skill().splitlines()) <= 170
+    text = _skill()
+    assert len(text.splitlines()) <= 95
+    assert len(text.encode("utf-8")) <= 4500
 
 
 def test_shared_shutdown_and_commit_operations_require_caller_approval() -> None:
@@ -70,8 +72,7 @@ def test_shared_shutdown_and_commit_operations_require_caller_approval() -> None
         for verb in ("stop *--all*", "stop *--force*", "commit *", "* commit *", "journal *--clear*", "* journal *--clear*",
                      "journal *--include-unknown*", "* journal *--include-unknown*", "*--accept-dialog*", "*--discard-changes*"):
             assert f"{shell}(agent-browser {verb})" in rules
-    # MCP rules match tool names only: browser_commit (a discarding stop is its operation stop) asks, a plain browser_stop does not.
-    assert "mcp__*__browser_commit" in rules and not any("browser_stop" in rule for rule in rules)
+    assert not any(rule.startswith("mcp__") for rule in rules)
 
 
 def test_every_example_verb_and_flag_exists_in_the_parser() -> None:
@@ -84,7 +85,7 @@ def test_every_example_verb_and_flag_exists_in_the_parser() -> None:
             assert inner in verbs
             verb = inner
         for flag in re.findall(r"--[a-z-]+", rest):
-            assert flag in verbs[verb] or flag in {"--profile", "--timeout", "--snapshot", "--max-bytes"}, f"{verb} has no flag {flag}"
+            assert flag in verbs[verb] or flag in {"--profile", "--timeout", "--snapshot", "--no-snapshot", "--max-bytes"}, f"{verb} has no flag {flag}"
 
 
 def test_examples_never_start_an_argument_with_a_slash_or_chain_commands() -> None:
@@ -107,7 +108,7 @@ def test_the_loop_and_the_sign_in_handshake_are_present() -> None:
 
 
 def test_errors_table_covers_every_exit_2_class_the_model_can_hit() -> None:
-    text = _skill()
+    text = _skill() + (SKILL_DIR / "references" / "interfaces.md").read_text(encoding="utf-8")
     for cls in ("stale_ref", "ref_not_found", "not_found", "action_timeout", "action_failed", "guarded", "dialog", "unsaved_changes", "not_running", "timeout", "busy"):
         assert f"`{cls}`" in text, f"errors table lacks {cls}"
 
@@ -179,6 +180,7 @@ COMMITTING_FORMS = (
     "agent-browser --profile work stop --all", "agent-browser stop --discard-changes", "agent-browser click e5 --accept-dialog",
     "agent-browser fill e5 x --accept-dialog --dialog-text yes", "agent-browser goto https://example.com --discard-changes",
     "agent-browser fill-form --file f.json --discard-changes", "agent-browser tab 2 --close --discard-changes",
+    "agent-browser batch --file s.json --accept-dialog", "agent-browser commit batch --file s.json",
     "agent-browser --profile state journal --clear", "agent-browser --session stop stop --all",  # a flag value that names a verb
 )
 
@@ -212,7 +214,7 @@ def test_preapproved_verbs_exist_and_never_include_a_committing_verb() -> None:
     assert {"journal", "api", "run"} <= set(verbs) and not {"commit", "eval", "serve", "start", "clean"} & set(verbs)
 
 
-ACTION_VERBS = ("click", "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll", "upload", "eval", "fill-form")
+ACTION_VERBS = ("click", "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll", "upload", "eval", "fill-form", "batch")
 
 
 def test_dialog_hints_only_promise_flags_the_failing_verbs_have() -> None:

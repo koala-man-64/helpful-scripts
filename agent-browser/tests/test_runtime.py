@@ -683,7 +683,10 @@ def test_replies_carrying_page_data_are_marked_untrusted_centrally(make_daemon):
     assert {"tabs", "commands", "background_dialogs"} <= set(daemon.dispatch("state", {}, 1)["untrusted"])
     assert {"tabs", "url", "title"} <= set(daemon.dispatch("ping", {}, 1)["untrusted"])
     assert "commands" in daemon.dispatch("journal", {}, 1)["untrusted"]
-    assert daemon.dispatch("snapshot", {}, 5)["untrusted"] == common.UNTRUSTED_KEYS  # a handler's own list is kept
+    snap = daemon.dispatch("snapshot", {}, 5)
+    assert set(snap["untrusted"]) == set(snap) & set(common.UNTRUSTED_KEYS)
+    daemon.h_custom = lambda args, timeout: {"url": "http://x/a", "untrusted": ["chunk"]}
+    assert core_daemon.BrowserEngine.dispatch(daemon, "custom", {}, 1)["untrusted"] == ["chunk"]  # a handler's own list is kept
     daemon.h_echo = lambda args, timeout: {"url": "http://x/a", "count": 1}
     daemon.h_plain = lambda args, timeout: {"count": 1}
     assert core_daemon.BrowserEngine.dispatch(daemon, "echo", {}, 1)["untrusted"] == ["url"]

@@ -93,6 +93,21 @@ def input_value_lines(lines: Sequence[SnapLine], input_values: Mapping[str, Coll
     return [line for i, line in enumerate(lines) if _is_field(line, extra) and _carries_input(lines, i)]
 
 
+PRUNABLE_CONTAINERS = frozenset({"navigation", "region", "group", "form", "main", "tablist", "table", "listbox", "menu"})
+CHROME_ROLES = frozenset({"banner", "contentinfo", "navigation"})
+MAX_OPTIONS_SHOWN = 15
+_LINE_REF_RE = re.compile(r"(?:^|\s)@((?:f\d+)?e\d+)(?=\s|$|:)")
+
+
+def _line_ref(line: str) -> str | None:
+    """Extract the rendered @ref outside quoted names and trailing values so page text cannot forge diff keys."""
+    head = line.split(": ", 1)[0]
+    quote = head.rfind('"')
+    tail = head[quote + 1:] if quote >= 0 else head
+    m = _LINE_REF_RE.search(tail)
+    return m.group(1) if m else None
+
+
 def is_ref(target: str) -> bool:
     return bool(core_common.REF_RE.match(normalize_target(target)))
 
@@ -101,6 +116,7 @@ def normalize_target(target: str) -> str:
     t = (target or "").strip()
     t = re.sub(r"^\[ref=(.+)\]$", r"\1", t)
     t = re.sub(r"^ref=", "", t)
+    t = re.sub(r"^@(?=(?:f\d+)?e\d+\Z)", "", t)
     return t
 
 
@@ -124,7 +140,7 @@ def _render(line: SnapLine, keep_ref: bool, frame_names: dict[str, str] | None, 
     # Names, values and frame labels are page text: rendered single-line and without invisible characters, so none
     # can start a second line or carry text a person reading the snapshot would not see.
     attrs = [a for a in line.attrs if a.split("=")[0] in core_common.KEEP_ATTRS or a.startswith("level=")]
-    parts = ["- " + line.role]
+    parts = [line.role]
     if line.role == "iframe" and line.ref:
         label = (frame_names or {}).get(line.ref)
         if label:
@@ -133,7 +149,7 @@ def _render(line: SnapLine, keep_ref: bool, frame_names: dict[str, str] | None, 
         parts.append('"' + core_common.sanitize_text(name, cap, single_line=True).replace('"', '\\"') + '"')
     parts.extend(f"[{a}]" for a in attrs)
     if keep_ref and line.ref:
-        parts.append(f"[ref={line.ref}]")
+        parts.append(f"@{line.ref}")
     if line.role == "iframe" and line.ref and line.ref in prefixes:
         parts.append(f"(children {prefixes[line.ref]}e...)")
     text = " ".join(parts)
@@ -263,12 +279,13 @@ def describe_refs(text: str, refs: Collection[str], *, mask_refs: Collection[str
 
 def filter_snapshot(text: str, *, full: bool = False, find: str | None = None, frame_names: dict[str, str] | None = None,
                     mask_refs: Collection[str] = (), input_values: Mapping[str, Collection[str]] | None = None,
-                    secret_refs: Collection[str] = (), ref_lines: dict[str, str] | None = None) -> list[str]:
+                    secret_refs: Collection[str] = (), ref_lines: dict[str, str] | None = None,
+                    exclude_chrome: bool = False, visible_refs: Collection[str] | None = None) -> list[str]:
     """Reduce Playwright's ai-mode tree to what a small model can act on. Pure function.
 
     ref_lines, when given, is filled with each shown ref's line as printed, keyed by the ref Playwright parsed for
     it. Callers look a ref's line up there instead of searching the output, where a name or value can spell
-    [ref=e5] itself.
+    a ref itself.
 
     Typed values never pass through: a field line (see input_value_lines) whose ref is in mask_refs, or that has no
     ref, shows *** for its value and contents, and its value is removed from the names of the lines around it (and, for
@@ -279,16 +296,31 @@ def filter_snapshot(text: str, *, full: bool = False, find: str | None = None, f
     shown = _display(lines, mask_refs, input_values or {}, secret_refs)
     needle = (find or "").strip().lower()
     keep: list[tuple[bool, bool]] = []  # (keep line, keep ref)
-    stack: list[tuple[int, str]] = []   # (level, role) of ancestors
-    parent_roles: list[str | None] = []
-    for line, (name, value) in zip(lines, shown):
-        while stack and stack[-1][0] >= line.level:
+    stack: list[tuple[int, int, str]] = []   # (index, level, role) of ancestors
+    parent_indices: list[int | None] = []
+    excluded: list[bool] = []
+    chrome_level: int | None = None
+    for i, (line, (name, value)) in enumerate(zip(lines, shown)):
+        while stack and stack[-1][1] >= line.level:
             stack.pop()
-        parent = stack[-1][1] if stack else None
-        parent_roles.append(parent)
-        stack.append((line.level, line.role))
+        parent_idx = stack[-1][0] if stack else None
+        parent = stack[-1][2] if stack else None
+        parent_indices.append(parent_idx)
+        stack.append((i, line.level, line.role))
+        if exclude_chrome and not full:
+            if chrome_level is not None and line.level <= chrome_level:
+                chrome_level = None
+            if chrome_level is None and line.role in CHROME_ROLES:
+                chrome_level = line.level
+            in_chrome = chrome_level is not None
+        else:
+            in_chrome = False
+        excluded.append(in_chrome)
         if full:
             keep.append((True, bool(line.ref)))
+            continue
+        if in_chrome:
+            keep.append((False, False))
             continue
         role = line.role
         actionable = role in core_common.ACTIONABLE_ROLES or (role == "generic" and "cursor=pointer" in line.attrs)
@@ -296,25 +328,55 @@ def filter_snapshot(text: str, *, full: bool = False, find: str | None = None, f
         option = role == "option" and parent in core_common.OPTION_PARENTS
         if needle:
             match = needle in _render(line, True, frame_names, prefixes, name, value, cap=0).lower()
+            if visible_refs is not None and line.ref is not None and line.ref not in visible_refs:
+                match = False
             keep.append((match, actionable and match))
             continue
+        if visible_refs is not None:
+            in_view = line.ref is not None and line.ref in visible_refs and (actionable or context or option)
+            keep.append((in_view, actionable and in_view))
+            continue
         keep.append((actionable or context or option, actionable))
-    if needle and not full:
+    if (needle or visible_refs is not None) and not full:
         # keep ancestors of every match so the model sees where it sits
         for i in range(len(lines) - 1, -1, -1):
             if keep[i][0]:
                 level = lines[i].level
                 for j in range(i - 1, -1, -1):
                     if lines[j].level < level:
-                        if not keep[j][0]:
+                        if not keep[j][0] and not excluded[j]:
                             keep[j] = (True, lines[j].role in core_common.ACTIONABLE_ROLES or (lines[j].role == "generic" and "cursor=pointer" in lines[j].attrs))
                         level = lines[j].level
                         if level == 0:
                             break
-    out: list[str] = []
-    out_refs: list[str | None] = []     # the ref each printed line carries, parallel to out
+    # Collapse oversized option lists inside listbox/menu/tree when not in --full or --find mode.
+    collapsed_options: dict[int, int] = {}
+    if not full and not needle:
+        by_parent: dict[int, list[int]] = {}
+        for i, line in enumerate(lines):
+            p = parent_indices[i]
+            if keep[i][0] and line.role == "option" and p is not None and lines[p].role in core_common.OPTION_PARENTS:
+                by_parent.setdefault(p, []).append(i)
+        for indices in by_parent.values():
+            if len(indices) <= MAX_OPTIONS_SHOWN:
+                continue
+            priority = [idx for idx in indices if "selected" in lines[idx].attrs or "active" in lines[idx].attrs]
+            chosen = set(priority)
+            for idx in indices:
+                if len(chosen) >= MAX_OPTIONS_SHOWN:
+                    break
+                chosen.add(idx)
+            kept_in_order = [idx for idx in indices if idx in chosen]
+            hidden = len(indices) - len(kept_in_order)
+            for idx in indices:
+                if idx not in chosen:
+                    keep[idx] = (False, False)
+            if kept_in_order and hidden > 0:
+                collapsed_options[kept_in_order[-1]] = hidden
+    # Build kept entries with depths, then prune empty structural containers bottom-up.
+    items: list[list[Any]] = []  # [depth, role, keep_ref, text, ref]
     kept_levels: list[int] = []
-    for line, (keep_line, keep_ref), (name, value) in zip(lines, keep, shown):
+    for i, (line, (keep_line, keep_ref), (name, value)) in enumerate(zip(lines, keep, shown)):
         while kept_levels and kept_levels[-1] >= line.level:
             kept_levels.pop()
         if not keep_line:
@@ -326,8 +388,22 @@ def filter_snapshot(text: str, *, full: bool = False, find: str | None = None, f
         if line.role == "generic" and line.level == 0 and not full:
             kept_levels.pop()  # the root wrapper never renders; its children stay at depth 0
             continue
-        out.append("  " * depth + _render(line, keep_ref, frame_names, prefixes, name, value))
-        out_refs.append(line.ref if keep_ref else None)
+        items.append([depth, line.role, keep_ref, " " * depth + _render(line, keep_ref, frame_names, prefixes, name, value), line.ref if keep_ref else None])
+        if i in collapsed_options:
+            hidden = collapsed_options[i]
+            items.append([depth, "text", False, " " * depth + f"... (+{hidden} more options; use --find or --full)", None])
+    if not full and not needle:
+        surviving: list[list[Any]] = []
+        for item in reversed(items):
+            depth, role, keep_ref = item[0], item[1], item[2]
+            has_child = bool(surviving) and surviving[-1][0] > depth
+            if not has_child and not keep_ref and role in PRUNABLE_CONTAINERS:
+                continue
+            surviving.append(item)
+        surviving.reverse()
+        items = surviving
+    out = [item[3] for item in items]
+    out_refs = [item[4] for item in items]
     # A trailing colon promises children; drop it when the filter removed them all.
     for i, text in enumerate(out):
         if text.endswith(":"):
@@ -346,7 +422,8 @@ def budget_lines(lines: Sequence[str], max_bytes: int) -> tuple[list[str], bool]
     used = 0
     kept: list[str] = []
     for line in lines:
-        cost = len(json.dumps(line, ensure_ascii=False).encode("utf-8")) + 6
+        # First line's json.dumps quotes match outer quotes; each subsequent line's 2 quote bytes match `\n`.
+        cost = len(json.dumps(line, ensure_ascii=False).encode("utf-8"))
         if used + cost > max_bytes and kept:
             return kept, True
         used += cost
@@ -355,11 +432,32 @@ def budget_lines(lines: Sequence[str], max_bytes: int) -> tuple[list[str], bool]
 
 
 def diff_lines(before: Sequence[str] | None, after: Sequence[str]) -> dict[str, list[str]]:
-    """Return all changed lines; the envelope applies output limits and reports truncation."""
+    """Return changed lines (indent-insensitive, keyed by @ref); the envelope applies output limits and reports truncation."""
     if before is None:
-        return {"added": list(after), "removed": []}
-    before_set, after_set = set(before), set(after)
-    added = [l for l in after if l not in before_set]
-    removed = [l for l in before if l not in after_set]
-    return {"added": added, "removed": removed}
+        return {"added": list(after), "changed": [], "removed": []}
+    before_norm = [l.lstrip(" ") for l in before]
+    after_norm = [l.lstrip(" ") for l in after]
+    before_set, after_set = set(before_norm), set(after_norm)
+    before_refs = {ref for l in before_norm if (ref := _line_ref(l))}
+    added: list[str] = []
+    changed: list[str] = []
+    changed_refs: set[str] = set()
+    for raw, norm in zip(after, after_norm):
+        if norm in before_set:
+            continue
+        ref = _line_ref(norm)
+        if ref and ref in before_refs:
+            changed.append(raw)
+            changed_refs.add(ref)
+        else:
+            added.append(raw)
+    removed: list[str] = []
+    for raw, norm in zip(before, before_norm):
+        if norm in after_set:
+            continue
+        ref = _line_ref(norm)
+        if ref and ref in changed_refs:
+            continue
+        removed.append(raw)
+    return {"added": added, "changed": changed, "removed": removed}
 

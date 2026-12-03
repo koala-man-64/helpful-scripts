@@ -13,8 +13,8 @@ from typing import Any
 from . import common, policy
 
 DEFAULT_QUOTA = 1024 ** 3
-PRIVATE_ARGS = frozenset({"text", "js", "body", "json", "fields", "dialog_text", "headers", "token"})
-INSPECTION_BUDGET = 4000  # leave room for the MCP text + structuredContent envelope
+PRIVATE_ARGS = frozenset({"text", "js", "body", "json", "fields", "steps", "dialog_text", "headers", "token"})
+INSPECTION_BUDGET = 4000  # keep journal/state pages bounded and compact
 SETTLED = ("completed", "failed", "needs_human")  # a clear always removes these; unknown rows go by risk
 
 
@@ -189,7 +189,7 @@ class Journal:
                        (command_id, session, verb, common._utc_now(), json.dumps(_receipt_args(verb, args)), common.redact_url(url)))
 
     def finish(self, command_id: str, status: str, outcome: dict[str, Any]) -> None:
-        keys = {"effect", "observed", "error_class", "executed", "screenshots", "completed_fields", "pending", "handoff_id", "body_file", "expectations",
+        keys = {"effect", "observed", "error_class", "executed", "screenshots", "completed_fields", "completed_steps", "pending", "handoff_id", "body_file", "expectations",
                 "cleared_commands", "retained_commands", "cleared_handoffs", "retained_handoffs", "files_not_removed",
                 "status", "write_outcome", "persisted", "number", "diagnostics", "trace_file", "trace_error",
                 "export_file", "pages", "row_count", "duplicate_rows", "loop_count", "key_conflict_count",

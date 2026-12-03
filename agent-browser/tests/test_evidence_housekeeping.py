@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from agent_browser_core import common, daemon as core_daemon, evidence, mcp_server, policy
+from agent_browser_core import common, daemon as core_daemon, evidence, policy
 from test_daemon import _write_launch, serve_seams  # noqa: F401 - serve_seams is a fixture
 
 DAY = 86400
@@ -97,7 +97,7 @@ def test_sessions_is_bounded_and_takes_no_other_journal_option(make_daemon: Any,
         assert raised.value.error_class in (common.ERR_USAGE, common.ERR_GUARDED)
 
 
-def test_sessions_flag_reaches_the_daemon_from_the_cli_and_from_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sessions_flag_reaches_the_daemon_from_the_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_browser_core import cli
 
     sent: list[tuple[str, dict[str, Any]]] = []
@@ -105,13 +105,6 @@ def test_sessions_flag_reaches_the_daemon_from_the_cli_and_from_mcp(monkeypatch:
     monkeypatch.setattr(cli.core_session, "_request", lambda session, cmd, payload, timeout, **kw: sent.append((cmd, payload)) or {"sessions": []})
     assert cli.main(["journal", "--sessions"]) == 0
     assert sent[0][0] == "journal" and sent[0][1]["sessions"] is True
-
-    calls: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda command, arguments, **kw: calls.append((command, arguments)) or {"sessions": []})
-    assert "error" not in mcp_server.browser_read("journal", "s", sessions=True)
-    assert calls[0][0] == "journal" and calls[0][1]["sessions"] is True
-    refused = mcp_server.browser_read("text", "s", sessions=True)
-    assert refused["error"]["class"] == common.ERR_USAGE and len(calls) == 1
 
 
 # ---------------------------------------------------------------------------

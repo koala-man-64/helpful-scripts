@@ -11,7 +11,7 @@ def test_zero_timeout_snapshot_keeps_instant_read_behavior(make_daemon):
 
     result = daemon.dispatch("snapshot", {}, 0.0)
 
-    assert result["snapshot"] == ['- button "Save" [ref=e2]']
+    assert result["snapshot"] == 'button "Save" @e2'
 
 
 def test_deadline_expired_during_expectation_preflight_refuses_the_action(make_daemon, fake_clock, monkeypatch):

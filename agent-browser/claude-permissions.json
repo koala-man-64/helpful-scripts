@@ -28,9 +28,7 @@
       "PowerShell(agent-browser stop *--force*)",
       "PowerShell(agent-browser * stop *--force*)",
       "PowerShell(agent-browser *--accept-dialog*)",
-      "PowerShell(agent-browser *--discard-changes*)",
-      "mcp__*__browser_commit",
-      "mcp__*__browser_eval"
+      "PowerShell(agent-browser *--discard-changes*)"
     ]
   }
 }

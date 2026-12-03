@@ -1,9 +1,9 @@
-"""Public CLI/MCP entry points preserve capability options and permission boundaries."""
+"""Public CLI entry points preserve capability options and permission boundaries."""
 import json
 
 import pytest
 
-from agent_browser_core import cli, common, evidence, mcp_server, policy, session
+from agent_browser_core import cli, client, common, evidence, policy, session
 
 
 def cli_request(monkeypatch, argv):
@@ -50,55 +50,16 @@ def test_trace_on_control_commands_is_rejected_before_contact(monkeypatch, capsy
     assert json.loads(capsys.readouterr().err)["error"]["class"] == "usage"
 
 
-def test_mcp_table_supports_semantic_pagination_and_export(monkeypatch):
-    sent = []
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda command, payload, **kwargs:
-                        sent.append((command, payload)) or {"ok": True})
-    result = mcp_server.browser_read("table", "reader", target={"role": "table"}, next={"role": "button", "name": "Next"},
-                                     max_pages=4, max_rows=80, columns=["Name"], keys=["ID"], export_format="json", trace=True)
-    assert result["ok"]
-    assert sent[0][0] == "table"
-    assert sent[0][1]["next"] == {"role": "button", "name": "Next"}
-    assert sent[0][1]["export_format"] == "json"
-    assert sent[0][1]["trace"] is True
-
-
-def test_mcp_rejects_table_options_for_other_reads_before_invocation(monkeypatch):
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda *args, **kwargs: pytest.fail("must reject before invoking"))
-    result = mcp_server.browser_read("journal", "reader", next="#next")
-    assert result["error"]["class"] == "usage"
-
-
-@pytest.mark.parametrize("operation", ["state", "journal"])
-def test_mcp_rejects_control_trace_before_invocation(monkeypatch, operation):
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda *args, **kwargs: pytest.fail("must reject before invoking"))
-    assert mcp_server.browser_read(operation, "reader", trace=True)["error"]["class"] == "usage"
-    assert mcp_server.browser_commit(operation, "writer", trace=True)["error"]["class"] == "usage"
-
-
-def test_mcp_trace_must_be_a_boolean(monkeypatch):
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda *args, **kwargs: pytest.fail("must reject before invoking"))
-    assert mcp_server.browser_click("e1", "writer", trace="yes")["error"]["class"] == "validation"
-
-
-def test_mcp_new_capabilities_refuse_protocol_two_daemon_before_sending(monkeypatch):
+def test_new_capabilities_refuse_old_protocol_daemon_before_sending(monkeypatch):
     paths = common._paths("default")
     paths.dir.mkdir(parents=True, exist_ok=True)
     paths.lock.touch()
     monkeypatch.setattr(common, "_lock_held", lambda path: True)
     monkeypatch.setattr(session, "_read_session", lambda path: {"port": 1, "token": "synthetic", "protocol_version": 2})
     monkeypatch.setattr(session, "_request", lambda *args, **kwargs: pytest.fail("must not send unsupported options"))
-    reply = mcp_server.browser_read("table", "reader", next="#next", export_format="csv", trace=True)
-    assert reply["error"]["class"] == "protocol_mismatch"
-
-
-def test_mcp_form_accepts_success_checks_and_trace(monkeypatch):
-    sent = []
-    monkeypatch.setattr(mcp_server.client, "invoke", lambda command, payload, **kwargs:
-                        sent.append((command, payload)) or {"ok": True})
-    result = mcp_server.browser_fill_form([], "writer", expect=["checked:e2"], trace=True)
-    assert result["ok"]
-    assert sent[0][1]["expect"] == ["checked:e2"] and sent[0][1]["trace"]
+    with pytest.raises(RuntimeError) as exc:
+        client.invoke("table", {"next": "#next", "export_format": "csv", "trace": True}, session_id="reader")
+    assert exc.value.error_class == "protocol_mismatch"
 
 
 def test_pagination_requires_action_permission():

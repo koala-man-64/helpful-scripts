@@ -1,4 +1,4 @@
-"""Typed repo-private bridge for MCP and the ServiceNow client; never exports browser credentials."""
+"""Typed repo-private bridge for the ServiceNow client; never exports browser credentials."""
 from __future__ import annotations
 
 import os

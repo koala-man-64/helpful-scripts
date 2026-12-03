@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_browser_core import common, mcp_server, session
+from agent_browser_core import api, client, common, session
 from test_live_expansion import site
 import live_support
 
@@ -24,7 +24,7 @@ pytestmark = [
 ]
 
 TOOL = Path(__file__).resolve().parents[1] / "agent_browser.py"
-PROFILE = "mcp_path_audit"
+PROFILE = "path_audit"
 SESSION = "caller-relative-audit"
 
 
@@ -37,7 +37,7 @@ def _env(home: Path) -> dict[str, str]:
 
 
 @pytest.fixture
-def isolated_mcp_browser(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+def isolated_browser(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
     root = Path(tempfile.mkdtemp(prefix="abm", dir=os.getenv("TEMP") or None))
     failures = live_support.FailureWatch(request)
     ready = False
@@ -95,8 +95,8 @@ def isolated_doctor_home(request: pytest.FixtureRequest):
         assert not blocking, f"doctor probe browser processes survived teardown: {blocking}"
 
 
-def test_mcp_relative_api_body_and_upload_use_caller_directory(isolated_mcp_browser, site, monkeypatch):
-    browser = isolated_mcp_browser
+def test_relative_api_body_and_upload_use_caller_directory(isolated_browser, site, monkeypatch):
+    browser = isolated_browser
     daemon_file = browser["daemon_cwd"] / "payload.txt"
     caller_file = browser["caller_cwd"] / "payload.txt"
     daemon_file.write_bytes(b"daemon directory bytes")
@@ -121,36 +121,43 @@ def test_mcp_relative_api_body_and_upload_use_caller_directory(isolated_mcp_brow
     previous_cwd = Path.cwd()
     try:
         os.chdir(browser["caller_cwd"])
-        opened = mcp_server.browser_goto(f"{site.url}/home.html", SESSION, profile=PROFILE)
+        opened = client.invoke("goto", {"url": f"{site.url}/home.html"}, session_id=SESSION, profile=PROFILE, timeout=30)
         assert opened.get("url", "").endswith("/home.html"), opened
 
-        sent = mcp_server.browser_commit(
-            "api", SESSION, profile=PROFILE, url=f"{site.url}/audit-api-body", method="POST", body_file="payload.txt",
+        sent = client.invoke(
+            "api",
+            {"url": f"{site.url}/audit-api-body", "method": "POST", "body_file": "payload.txt", "headers": api.body_headers()},
+            session_id=SESSION, profile=PROFILE, committing=True,
         )
         assert sent.get("status") == 204, sent
         assert site.server.audit_api_bodies == [b"caller directory bytes"]
 
-        uploaded_page = mcp_server.browser_goto(f"{site.url}/audit_upload.html", SESSION, profile=PROFILE)
+        uploaded_page = client.invoke("goto", {"url": f"{site.url}/audit_upload.html"}, session_id=SESSION, profile=PROFILE, timeout=30)
         assert uploaded_page.get("url", "").endswith("/audit_upload.html"), uploaded_page
-        # File transfer has a tool of its own; the declared commit form is exercised below.
-        uploaded = mcp_server.browser_upload({"label": "Upload payload"}, ["payload.txt"], SESSION, profile=PROFILE)
+        uploaded = client.invoke("upload", {"target": {"label": "Upload payload"}, "files": ["payload.txt"]}, session_id=SESSION, profile=PROFILE)
         assert "error" not in uploaded, uploaded
-        observed = mcp_server.browser_wait(SESSION, profile=PROFILE, text="caller directory bytes", timeout=5)
+        observed = client.invoke("wait", {"text": "caller directory bytes"}, session_id=SESSION, profile=PROFILE, timeout=5)
         assert "text" in observed.get("satisfied", []), observed
-        contents = mcp_server.browser_read("text", SESSION, profile=PROFILE)
+        contents = client.invoke("text", {}, session_id=SESSION, profile=PROFILE)
         assert "caller directory bytes" in contents.get("text", ""), contents
 
         caller_file.unlink()
-        missing_body = mcp_server.browser_commit(
-            "api", SESSION, profile=PROFILE, url=f"{site.url}/audit-api-body", method="POST", body_file="payload.txt",
-        )
-        assert missing_body.get("error", {}).get("class") == common.ERR_NOT_FOUND, missing_body
+        with pytest.raises(ValueError) as missing_body:
+            client.invoke(
+                "api",
+                {"url": f"{site.url}/audit-api-body", "method": "POST", "body_file": "payload.txt", "headers": api.body_headers()},
+                session_id=SESSION, profile=PROFILE, committing=True,
+            )
+        assert missing_body.value.error_class == common.ERR_NOT_FOUND
         assert site.server.audit_api_bodies == [b"caller directory bytes"]
 
-        missing_upload = mcp_server.browser_commit(
-            "upload", SESSION, profile=PROFILE, target={"label": "Upload payload"}, files=["payload.txt"],
-        )
-        assert missing_upload.get("error", {}).get("class") == common.ERR_NOT_FOUND, missing_upload
+        with pytest.raises(ValueError) as missing_upload:
+            client.invoke(
+                "upload",
+                {"target": {"label": "Upload payload"}, "files": ["payload.txt"]},
+                session_id=SESSION, profile=PROFILE, committing=True,
+            )
+        assert missing_upload.value.error_class == common.ERR_NOT_FOUND
     finally:
         os.chdir(previous_cwd)
 

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from agent_browser_core import cli, client, common, daemon, mcp_server, policy, session
+from agent_browser_core import cli, client, common, daemon, policy, session
 
 
 @pytest.mark.parametrize("hosts", [[], ["", "  "]])
@@ -62,7 +62,7 @@ def test_user_profile_resolver_rejects_internal_doctor_profile(monkeypatch: pyte
     assert from_environment.value.error_class == common.ERR_VALIDATION
 
 
-def test_public_cli_and_mcp_entrypoints_reject_internal_doctor_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_public_cli_and_client_entrypoints_reject_internal_doctor_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     def unexpected_start(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("reserved profile reached browser startup")
 
@@ -78,9 +78,6 @@ def test_public_cli_and_mcp_entrypoints_reject_internal_doctor_profile(monkeypat
             args.func(args)
         assert exc.value.error_class == common.ERR_VALIDATION
 
-    with pytest.raises(ValueError) as exc:
-        mcp_server.browser_start("mcp-session", "_doctor")
-    assert exc.value.error_class == common.ERR_VALIDATION
     with pytest.raises(ValueError) as exc:
         client.invoke("goto", {"url": "https://allowed.example"}, profile="_doctor")
     assert exc.value.error_class == common.ERR_VALIDATION
@@ -140,7 +137,7 @@ def test_doctor_live_probe_keeps_internal_data_fixture_route(
     def request(_session: dict[str, Any], command: str, args: dict[str, Any], timeout: float) -> dict[str, Any]:
         calls.append((command, args))
         if command == "goto":
-            return {"snapshot": ['- button "ok" [ref=e1]', '- button "inner" [ref=f1e1]']}
+            return {"snapshot": 'button "ok" @e1\nbutton "inner" @f1e1'}
         return {}
 
     monkeypatch.setattr(session, "_request", request)

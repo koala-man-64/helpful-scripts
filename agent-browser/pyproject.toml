@@ -19,11 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9"]
-mcp = ["mcp>=1.29,<2"]
 
 [project.scripts]
 agent-browser = "agent_browser:main"
-agent-browser-mcp = "agent_browser_core.mcp_server:main"
 
 [tool.setuptools]
 py-modules = ["agent_browser"]

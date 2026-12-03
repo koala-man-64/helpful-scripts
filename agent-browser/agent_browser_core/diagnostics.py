@@ -22,7 +22,7 @@ MAX_TRACE_EVENTS = 2000
 # These are BrowserEngine handler verbs that can perform or inspect a synchronous browser command.
 # Control / receipt verbs and the cooperative wait are intentionally excluded.
 TRACE_COMMANDS = frozenset({
-    "goto", "snapshot", "click", "screenshot", "table", "diagnose", "run", "fill-form", "api",
+    "goto", "snapshot", "click", "screenshot", "table", "diagnose", "run", "fill-form", "batch", "api",
     "fill", "type", "press", "select", "check", "uncheck", "hover", "scroll", "upload", "text",
     "value", "back", "reload", "tabs", "tab", "downloads", "eval",
 })

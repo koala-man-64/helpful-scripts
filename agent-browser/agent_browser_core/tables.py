@@ -19,6 +19,11 @@ MAX_PAGES = 100
 DEFAULT_PAGES = 10
 MAX_ROWS = 10_000
 DEFAULT_ROWS = 1_000
+DEFAULT_INLINE_ROWS = 100
+DEFAULT_CELL_CHARS = 250
+EXPORT_CELL_CHARS = 2000
+MIN_CELL_CHARS = 20
+MAX_CELL_CHARS = 2000
 MAX_COLUMNS = 256
 MAX_EXPORT_BYTES = 32 * 1024 * 1024
 MAX_TABLE_BYTES = 16 * 1024 * 1024
@@ -47,10 +52,10 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
     values = _validate_options(args)
     paginating = values["next"] is not None
     no_options = not paginating and not any(
-        args.get(name) is not None for name in ("max_rows", "columns", "keys", "export_format")
+        args.get(name) is not None for name in ("max_rows", "columns", "keys", "export_format", "offset", "find")
     )
     if no_options:
-        return _extract_compat_page(engine, args, timeout)
+        return _extract_compat_page(engine, args, timeout, cell_chars=values["max_cell_chars"])
 
     if paginating and _is_ref_target(args.get("target")):
         raise common._tag(
@@ -73,8 +78,13 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
         engine.table_rows.pop(page, None)
         engine.table_row_epochs.pop(page, None)
 
-    max_rows = values["max_rows"] or DEFAULT_ROWS
+    max_rows = values["max_rows"] or (DEFAULT_ROWS if paginating or values["export_format"] else DEFAULT_INLINE_ROWS)
     max_pages = values["max_pages"] or DEFAULT_PAGES
+    offset = values["offset"]
+    find_needle = values["find"].lower() if values["find"] is not None else None
+    cell_chars = values["max_cell_chars"]
+    slicing = offset > 0 or find_needle is not None
+    collect_cap = MAX_ROWS if slicing else max_rows
     deadline = args.get("_deadline", common._now() + max(float(timeout), 0.0))
     if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
         raise common._tag(ValueError("Invalid table command deadline."), common.ERR_VALIDATION)
@@ -102,14 +112,15 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
             break
         deduplicate_rows = paginating or values["keys"] is not None
         page_row_budget = (
-            _page_row_budget(max_rows - len(rows), seen_keys, values["keys"], key_indexes)
+            _page_row_budget(collect_cap - len(rows), seen_keys, values["keys"], key_indexes)
             if deduplicate_rows else None
         )
-        read_limit = raw_limit if deduplicate_rows else min(raw_limit, max_rows - len(rows))
+        read_limit = raw_limit if (deduplicate_rows or slicing) else min(raw_limit, collect_cap - len(rows))
         try:
             page_headers, raw_rows, more_rows, byte_limited, deadline_hit, headers_complete = _read_page(
                 engine, page, table, keep_refs=not paginating,
                 row_limit=read_limit, deadline=float(deadline), row_budget=page_row_budget,
+                cell_chars=cell_chars,
             )
         except _DeadlineExceeded:
             stop_reason, complete, truncated = "deadline", False, True
@@ -165,13 +176,13 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
         if should_deduplicate:
             conflict, added, duplicates, output_bytes, byte_limited_output, row_limited = _append_page_rows(
                 raw_rows, page_headers, selected_indexes, key_indexes, rows, seen_keys,
-                max_rows=max_rows, keep_refs=not paginating,
+                max_rows=collect_cap, keep_refs=not paginating,
                 byte_budget=MAX_TABLE_BYTES, current_bytes=output_bytes,
             )
             duplicate_rows += duplicates
         else:
             conflict, added, output_bytes, byte_limited_output, row_limited = _project_page_rows(
-                raw_rows, selected_indexes, rows, max_rows=max_rows,
+                raw_rows, selected_indexes, rows, max_rows=collect_cap,
                 keep_refs=not paginating, byte_budget=MAX_TABLE_BYTES,
                 current_bytes=output_bytes,
             )
@@ -210,7 +221,7 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
         if page_count >= max_pages:
             stop_reason, complete, truncated = "page_limit", False, True
             break
-        if len(rows) >= max_rows:
+        if len(rows) >= collect_cap:
             stop_reason, complete, truncated = "row_limit", False, True
             break
         if rows_scanned >= MAX_ROWS:
@@ -258,6 +269,15 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
 
     if schema is None and (values["columns"] or values["keys"]):
         raise common._tag(ValueError("Table headers could not be established for the requested columns or keys."), common.ERR_VALIDATION)
+    if slicing:
+        matched = [row for row in rows if any(find_needle in cell.lower() for cell in row["cells"])] if find_needle is not None else rows
+        sliced = matched[offset:offset + max_rows]
+        if offset + len(sliced) < len(matched):
+            truncated = True
+            complete = False
+            if stop_reason in (None, "single_page"):
+                stop_reason = "row_limit"
+        rows = sliced
     result: dict[str, Any] = {
         "columns": output_columns,
         "rows": rows,
@@ -274,6 +294,8 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
         "truncated": truncated,
         "stop_reason": stop_reason,
     }
+    if truncated and stop_reason == "row_limit" and not values["export_format"]:
+        result["more_rows"] = True
     if not paginating:
         _remember_row_refs(engine, page, rows)
     if values["export_format"]:
@@ -302,13 +324,38 @@ def _validate_options(args: dict[str, Any]) -> dict[str, Any]:
         raise common._tag(ValueError("--max-pages requires --next."), common.ERR_USAGE)
     max_pages = _limit(args.get("max_pages"), "max-pages", DEFAULT_PAGES, MAX_PAGES) if next_target is not None else None
     max_rows = _limit(args.get("max_rows"), "max-rows", DEFAULT_ROWS, MAX_ROWS) if next_target is not None or args.get("max_rows") is not None else None
+    export_fmt = _export_format(args.get("export_format"))
+    raw_cell_chars = args.get("max_cell_chars")
+    if raw_cell_chars is None:
+        max_cell_chars = EXPORT_CELL_CHARS if export_fmt else DEFAULT_CELL_CHARS
+    else:
+        if isinstance(raw_cell_chars, bool) or not isinstance(raw_cell_chars, int) or not MIN_CELL_CHARS <= raw_cell_chars <= MAX_CELL_CHARS:
+            raise common._tag(ValueError(f"--max-cell-chars must be an integer from {MIN_CELL_CHARS} to {MAX_CELL_CHARS}."), common.ERR_VALIDATION)
+        max_cell_chars = raw_cell_chars
+    raw_offset = args.get("offset")
+    if raw_offset is None:
+        offset = 0
+    else:
+        if isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+            raise common._tag(ValueError("--offset must be an integer >= 0."), common.ERR_VALIDATION)
+        offset = raw_offset
+    raw_find = args.get("find")
+    if raw_find is None:
+        find = None
+    else:
+        if not isinstance(raw_find, str) or not raw_find.strip():
+            raise common._tag(ValueError("--find must be a nonempty string."), common.ERR_VALIDATION)
+        find = raw_find.strip()
     return {
         "next": next_target,
         "max_pages": max_pages,
         "max_rows": max_rows,
         "columns": _names(args.get("columns"), "column"),
         "keys": _names(args.get("keys"), "key"),
-        "export_format": _export_format(args.get("export_format")),
+        "export_format": export_fmt,
+        "max_cell_chars": max_cell_chars,
+        "offset": offset,
+        "find": find,
     }
 
 
@@ -366,14 +413,15 @@ def _resolve_table(engine: Any, page: Any, target: Any) -> Any:
     return table
 
 
-def _extract_compat_page(engine: Any, args: dict[str, Any], timeout: float) -> dict[str, Any]:
+def _extract_compat_page(engine: Any, args: dict[str, Any], timeout: float, *, cell_chars: int = DEFAULT_CELL_CHARS) -> dict[str, Any]:
     page = engine.target_page(args)
     table = _resolve_table(engine, page, args.get("target"))
     deadline = args.get("_deadline", common._now() + max(float(timeout), 0.0))
     if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
         raise common._tag(ValueError("Invalid table command deadline."), common.ERR_VALIDATION)
     headers, rows, more, byte_limited, deadline_hit, headers_complete = _read_page(
-        engine, page, table, keep_refs=True, row_limit=DEFAULT_ROWS, deadline=float(deadline)
+        engine, page, table, keep_refs=True, row_limit=DEFAULT_INLINE_ROWS, deadline=float(deadline),
+        cell_chars=cell_chars,
     )
     _remember_row_refs(engine, page, rows)
     result = {
@@ -391,12 +439,15 @@ def _extract_compat_page(engine: Any, args: dict[str, Any], timeout: float) -> d
     if stop_reason:
         result.update({"complete": False, "truncated": True, "stop_reason": stop_reason,
                        "rows_scanned": len(rows)})
+        if more:
+            result["more_rows"] = True
     return result
 
 
 def _read_page(engine: Any, page: Any, table: Any, *, keep_refs: bool, row_limit: int | None,
                deadline: float,
-               row_budget: Callable[[list[str], list[str]], bool] | None = None
+               row_budget: Callable[[list[str], list[str]], bool] | None = None,
+               cell_chars: int = DEFAULT_CELL_CHARS,
                ) -> tuple[list[str], list[dict[str, Any]], bool, bool, bool, bool]:
     headers: list[str] = []
     headers_complete = True
@@ -445,7 +496,7 @@ def _read_page(engine: Any, page: Any, table: Any, *, keep_refs: bool, row_limit
         row_bytes = 2
         for cell_index, cell in enumerate(cell_locs):
             try:
-                text = common.sanitize_text(_locator_text(cell, CELL_TEXT_JS, deadline), 2000)
+                text = common.sanitize_text(_locator_text(cell, CELL_TEXT_JS, deadline), cell_chars)
             except _DeadlineExceeded:
                 deadline_hit = True
                 break
