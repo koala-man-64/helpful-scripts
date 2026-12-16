@@ -256,6 +256,7 @@ def test_text_expectation_counts_text_in_a_tab_the_action_opened(make_daemon):
     daemon, ctx, page = make_daemon(snapshot_text='- button "Save" [ref=e2]\n')
     page.main_frame.body_text = "Saved searches"
     popup = FakePage(ctx, url="http://x/popup")
+    popup.opener = lambda: page
     popup.main_frame.body_text = "Saved"
     page.elements["e2"].click_side_effect = lambda: ctx.emit("page", popup)
     result = daemon.dispatch("click", {"target": "e2", "expect": ["text:Saved"]}, 30)

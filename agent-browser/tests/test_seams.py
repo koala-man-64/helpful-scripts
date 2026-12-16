@@ -112,7 +112,7 @@ def test_module_docstring_lists_every_env_var_the_code_reads() -> None:
     assert not missing, f"document these in the module docstring: {missing}"
 
 
-def test_every_pending_job_records_whether_it_executed() -> None:
+def test_every_pending_job_records_its_deadline_and_whether_it_executed() -> None:
     """stop and commit journal --clear finish an abandoned job as unknown when it ran; a job without the key would be finished failed and deleted."""
     jobs = [node for node in ast.walk(TREE) if isinstance(node, ast.Assign)
             and any(isinstance(t, ast.Subscript) and ast.unparse(t.value) == "self.jobs" for t in node.targets)]
@@ -121,6 +121,7 @@ def test_every_pending_job_records_whether_it_executed() -> None:
         assert isinstance(node.value, ast.Dict), f"line {node.lineno}: build the job as a dict literal so its keys can be checked"
         keys = {key.value for key in node.value.keys if isinstance(key, ast.Constant)}
         assert "executed" in keys, f"line {node.lineno}: job dict lacks 'executed'"
+        assert "deadline" in keys, f"line {node.lineno}: maintenance cannot expire a job without a deadline"
 
 
 def test_every_error_class_constant_is_used_beyond_the_exit_table() -> None:

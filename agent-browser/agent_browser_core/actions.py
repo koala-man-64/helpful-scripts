@@ -518,9 +518,21 @@ class VerifiedActionsMixin:
     def _do_action(self, args, timeout, action, run, **kwargs):
         return super()._do_action(args, timeout, action, run, **kwargs)
 
-    def _verify_result(self, command_id, result, specs, page, url, deadline):
+    def _verify_result(self, command_id, result, specs, page, url, deadline, args):
         persisted = [spec for spec in specs if spec["kind"] == "persisted"]
         reload_state = {"attempted": False, "completed": False, "latched_outcomes": None}
+        no_snapshot = args.get("no_snapshot")
+        max_bytes = args.get("max_bytes") or common.DEFAULT_MAX_BYTES
+        # --tab leaves the foreground alone. Pin the reported page once, including across polls.
+        # A tab opened explicitly by goto --new-tab has no browser opener.
+        child_id = (result.get("new_tab") or {}).get("id")
+        child = next((p for p in self.pages if self.tab_ids.get(p) == child_id), None) if child_id else None
+        if child is not None and not (args.get("new_tab") and result.get("tab_id") == child_id):
+            try:
+                if child.opener() is not page:
+                    child = None
+            except Exception:  # a closed or unidentifiable popup cannot establish success
+                child = None
 
         def expired(satisfied):
             self.jobs.pop(command_id, None)
@@ -549,9 +561,15 @@ class VerifiedActionsMixin:
                 reload_state["completed"] = True
                 # The original action envelope has refs from before this reload. Replace its page state so callers
                 # receive only refs minted from the current DOM while retaining the original command/receipt fields.
-                for key in ("target_line", "changes", "value_after", "new_tab", "frames_loading", "note"):
+                for key in ("target_line", "changes", "value_after", "new_tab", "frames_loading", "note",
+                            "frames", "snapshot", "snapshot_file", "lines", "refs_valid", "truncated",
+                            "sign_in_suspected", "sign_in_reasons", "off_allowlist"):
                     result.pop(key, None)
-                result.update(self.snap_envelope(page, navigated=True))
+                refreshed = (self.brief_envelope(page, navigated=True) if no_snapshot else
+                             self.snap_envelope(page, navigated=True, max_bytes=max_bytes))
+                result.update(refreshed)
+                keys = dict.fromkeys([*result.get("untrusted", []), *common.UNTRUSTED_KEYS])
+                result["untrusted"] = [key for key in keys if key in result]
             finally:
                 self._end()
                 self.new_pages = new_pages
@@ -603,7 +621,7 @@ class VerifiedActionsMixin:
             try:
                 if common._now() >= deadline:
                     expired([{"kind": spec["kind"], "passed": False} for spec in specs])
-                check_page = self.current if self.current is not None and result.get("new_tab") else page
+                check_page = child if child in self.pages and not child.is_closed() else page
                 latched = reload_state["latched_outcomes"]
                 if persisted and latched is not None:
                     outcomes = dict(latched)
@@ -641,8 +659,10 @@ class VerifiedActionsMixin:
                     except Exception:  # noqa: BLE001 - runtime cancellation must remain authoritative
                         pass
 
-                self.jobs[command_id] = {"session": self.session_id, "checker": check, "executed": bool(result.get("executed", self.action_attempted)),
-                                         "watches": [spec["watch"] for spec in specs if "watch" in spec], "cleanup": cleanup}
+                if command_id not in self.jobs:
+                    self.jobs[command_id] = {"session": self.session_id, "checker": check, "deadline": deadline,
+                                             "executed": bool(result.get("executed", self.action_attempted)),
+                                             "watches": [spec["watch"] for spec in specs if "watch" in spec], "cleanup": cleanup}
                 reply["pending"] = True
                 return reply
             except Exception:

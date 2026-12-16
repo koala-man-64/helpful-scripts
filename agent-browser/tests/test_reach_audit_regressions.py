@@ -350,7 +350,7 @@ class _Cell:
 
     def evaluate(self, script: str, timeout: float | None = None) -> str:
         if script == reach.tables.CELL_TEXT_JS:
-            return self.text[:2000]
+            return self.text
         if script == reach.tables.HEADER_TEXT_JS:
             return self.text[:500]
         raise AssertionError(f"unexpected table cell evaluation: {script}")

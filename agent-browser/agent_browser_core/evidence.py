@@ -192,7 +192,7 @@ class Journal:
         keys = {"effect", "observed", "error_class", "executed", "screenshots", "completed_fields", "completed_steps", "pending", "handoff_id", "body_file", "expectations",
                 "cleared_commands", "retained_commands", "cleared_handoffs", "retained_handoffs", "files_not_removed",
                 "status", "write_outcome", "persisted", "number", "diagnostics", "trace_file", "trace_error",
-                "export_file", "pages", "row_count", "duplicate_rows", "loop_count", "key_conflict_count",
+                "export_file", "pages", "row_count", "duplicate_rows", "loop_count", "key_conflict_count", "cells_clipped",
                 "complete", "truncated", "stop_reason"}
         safe = {k: outcome[k] for k in keys if k in outcome}
         with self.connect() as db:

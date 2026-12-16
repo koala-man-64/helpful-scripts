@@ -441,7 +441,8 @@ class ReachMixin:
                 self.journal.finish(command_id, "unknown", {"executed": True, "error_class": "persistence_unverified"})
                 raise common._tag(RuntimeError("Work-note persistence was not verified after reload. Inspect the record; do not replay the write."), common.ERR_TIMEOUT,
                                   details={"command_id": command_id, "executed": True})
-            else:
-                self.jobs[command_id] = {"session": self.session_id, "checker": verify, "executed": True, "watches": [posts]}
+            elif command_id not in self.jobs:
+                self.jobs[command_id] = {"session": self.session_id, "checker": verify, "executed": True,
+                                         "deadline": deadline, "watches": [posts]}
             return result
         return verify()

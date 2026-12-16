@@ -287,8 +287,16 @@ class OperatingMixin:
         return report
 
     def maintain(self) -> None:
-        """Housekeeping between requests: apply evidence_retention_days, when it is set, at start and then once a day.
-        A failure is logged and tried again the next day. It never stops the daemon."""
+        """Expire jobs even when the client disappeared. Retention runs separately, at most daily."""
+        if self.jobs:
+            now = common._now()
+            for command_id, job in list(self.jobs.items()):
+                if now >= job["deadline"]:
+                    try:
+                        self._end_pending(command_id, job, common.ERR_TIMEOUT)
+                    except RuntimeError as exc:
+                        # Keep the job for a retry if its terminal receipt could not be written.
+                        self.dlog(f"could not expire {command_id}: {type(exc).__name__}")
         if not self.config.get("evidence_retention_days") or common._now() < self._retention_due:
             return
         self._retention_due = common._now() + RETENTION_INTERVAL
@@ -441,6 +449,17 @@ class OperatingMixin:
         for key, entry in list(self._diagnostic_requests.items()):
             if entry["recorder"] is recorder:
                 self._diagnostic_requests.pop(key, None)
+
+    def _end_pending(self, command_id: str, job: dict[str, Any], reason: str) -> None:
+        """Finish without running the checker. A checker can itself navigate or reload."""
+        executed = bool(job.get("executed"))
+        outcome = {"error_class": reason, "executed": executed, "pending": False}
+        recorder = job.get("diagnostics_recorder")
+        if isinstance(recorder, diagnostics.CommandDiagnostics):
+            outcome["diagnostics"] = recorder.as_dict()
+        self.journal.finish(command_id, "unknown" if executed else "failed", outcome)
+        self._cleanup_pending_job(job)
+        self.jobs.pop(command_id)
 
     def _cleanup_pending_job(self, job: dict[str, Any]) -> None:
         cleanup = job.get("cleanup")
@@ -720,12 +739,8 @@ class OperatingMixin:
                     trace_file, trace_error = self._finish_trace(trace_context, command_id)
             result["executed"] = executed
             if specs:
-                result = self._verify_result(command_id, result, specs, expected_page, expected_url, expectation_deadline)
+                result = self._verify_result(command_id, result, specs, expected_page, expected_url, expectation_deadline, args)
             self._note_seen(cmd, args, result)
-            if result.get("pending") and command_id in self.jobs:
-                self.jobs[command_id]["before_counts"] = before
-                if recorder is not None:
-                    self.jobs[command_id]["diagnostics_recorder"] = recorder
             result.update(command_id=command_id, session_id=sid, contract_version=common.CONTRACT_VERSION)
             observed = {k: self.session_counts.get(sid, {}).get(k, 0) - v for k, v in before.items()
                         if self.session_counts.get(sid, {}).get(k, 0) - v > 0}
@@ -750,6 +765,11 @@ class OperatingMixin:
                 result["trace_file"] = trace_file
             if trace_error:
                 result["trace_error"] = trace_error
+            if result.get("pending") and command_id in self.jobs:
+                # Polls produce fresh replies. Keep evidence captured once by this dispatch.
+                keys = ("screenshots", "trace_file", "trace_error", "site_notes")
+                self.jobs[command_id].update(before_counts=before, diagnostics_recorder=recorder,
+                                             evidence={key: result[key] for key in keys if key in result})
             # A handoff finishes this command; its handoff row, not the receipt, carries the open human action.
             # The reply stays pending: true with status needs_human, which tells callers to stop polling.
             needs_human = result.get("status") == "needs_human"
@@ -830,6 +850,21 @@ class OperatingMixin:
     def _poll(self, args: dict[str, Any]) -> dict[str, Any]:
         command_id = str(args.get("command_id") or "")
         job = self.jobs.get(command_id)
+        if job is None:
+            # Maintenance can beat the final poll. Recover the timeout from this session's receipt.
+            row = evidence.read_receipt(self.paths.dir, self.session_id, command_id)
+            if row and row["status"] in {"failed", "unknown"}:
+                outcome = json.loads(row["outcome"] or "{}")
+                if outcome.get("error_class") == common.ERR_TIMEOUT:
+                    details = {"command_id": command_id, "executed": bool(outcome.get("executed")),
+                               "receipt": "state --command " + command_id}
+                    if "expectations" in outcome:
+                        details["expectations"] = outcome["expectations"]
+                    if row["verb"] == "wait":
+                        raise common._tag(RuntimeError("Wait deadline expired; the command was not replayed."), common.ERR_TIMEOUT,
+                                          hint=common._hint("wait_timeout", self.profile), details=details)
+                    raise common._tag(RuntimeError("Deadline expired. Inspect the receipt before retrying. Do not replay an uncertain write."),
+                                      common.ERR_TIMEOUT, hint=common._hint("inspect_receipt", self.profile), details=details)
         if job is None or job["session"] != self.session_id:
             raise common._tag(ValueError("Pending operation not found for this session; inspect its journal receipt."), common.ERR_NOT_FOUND)
         previous_diagnostics = self._active_diagnostics
@@ -841,6 +876,7 @@ class OperatingMixin:
                 reply = job["checker"]()
             else:
                 reply = self._poll_wait(command_id, job)
+            reply.update(job.get("evidence", {}))
             if isinstance(recorder, diagnostics.CommandDiagnostics):
                 reply["diagnostics"] = recorder.as_dict()
             if "before_counts" in job:
@@ -851,7 +887,6 @@ class OperatingMixin:
                 else:
                     reply.pop("observed", None)
                 if command_id in self.jobs:
-                    self.jobs[command_id]["before_counts"] = job["before_counts"]
                     if isinstance(recorder, diagnostics.CommandDiagnostics):
                         self.journal.finish(command_id, "pending", reply)
                 else:
@@ -991,13 +1026,7 @@ class OperatingMixin:
         self.sessions[self.session_id]["seen_id"] = ""  # released: its next tab is a fresh start, not a change
         for command_id, job in list(self.jobs.items()):
             if job["session"] == self.session_id:
-                outcome = {"error_class": "session_released", "executed": bool(job.get("executed")), "pending": False}
-                recorder = job.get("diagnostics_recorder")
-                if isinstance(recorder, diagnostics.CommandDiagnostics):
-                    outcome["diagnostics"] = recorder.as_dict()
-                self.journal.finish(command_id, "unknown" if job.get("executed") else "failed", outcome)
-                self._cleanup_pending_job(job)
-                self.jobs.pop(command_id)
+                self._end_pending(command_id, job, "session_released")
         if not self.used_sessions:
             self._mark_stop("stop")
         result = {"released": self.session_id, "stopped": True, "stopping": self.stop_reason is not None}
@@ -1064,13 +1093,7 @@ class OperatingMixin:
         # An abandoned job's receipt is finished, not dropped: a job that ran leaves an unknown receipt the clear keeps.
         for command_id, job in list(self.jobs.items()):
             if job["session"] == self.session_id:
-                outcome = {"error_class": "cleared", "executed": bool(job.get("executed")), "pending": False}
-                recorder = job.get("diagnostics_recorder")
-                if isinstance(recorder, diagnostics.CommandDiagnostics):
-                    outcome["diagnostics"] = recorder.as_dict()
-                self.journal.finish(command_id, "unknown" if job.get("executed") else "failed", outcome)
-                self._cleanup_pending_job(job)
-                self.jobs.pop(command_id)
+                self._end_pending(command_id, job, "cleared")
         result, retained = self.journal.clear(self.session_id, args.get("_command_id", ""), bool(args.get("include_unknown")))
         # The rows are gone now, so a file that cannot be removed is reported, not raised; a later clear retries it.
         failed = sum(_purge_evidence_dir(resolved, retained) for resolved in targets)

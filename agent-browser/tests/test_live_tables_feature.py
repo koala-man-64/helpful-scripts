@@ -10,6 +10,17 @@ import pytest
 from test_live_expansion import PROFILE, cli, live_home, site, pytestmark
 
 
+def test_table_can_match_and_distinguish_rows_beyond_the_export_cap(cli, site):
+    session = ("--session", "long-paths")
+    cli.ok("goto", f"{site.url}/audit_table_pages.html?mode=long", *session)
+    result = cli.ok("table", "#records", "--key", "Path", "--export", "json", *session)
+    saved = json.loads(Path(result["export_file"]).read_text(encoding="utf-8"))
+    assert saved["complete"] and saved["row_count"] == 2 and not saved["duplicate_rows"]
+    assert saved["cells_clipped"] == result["cells_clipped"] == 2
+    assert saved["rows"][0]["cells"][0] == "x" * 2000 + "..."
+    assert cli.ok("table", "#records", "--find", "South", *session)["row_count"] == 1
+
+
 def test_live_one_row_preview_reads_only_the_needed_rows(cli, site):
     session = "table-preview"
     cli.ok("goto", f"{site.url}/rows.html", "--session", session)

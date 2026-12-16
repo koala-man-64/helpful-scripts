@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-browser"
-version = "0.2.0"
+version = "0.3.0"
 description = "Drive a real, visible Edge/Chrome window from a shell: a Playwright CLI with JSON output built for small AI models."
 readme = "README.md"
 requires-python = ">=3.10"

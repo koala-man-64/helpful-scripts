@@ -47,6 +47,11 @@ Installing repository templates is a separate step; editing them does not update
 
 ### Update an existing installation after a merge
 
+Version `0.3.0` uses JSON contract 2 and daemon protocol 4. Check all three with
+`agent-browser --version`. This release is CLI-only. Callers using the old MCP
+entry point need to switch to the CLI. Refresh the installed skill from `skill/`
+so it describes the same commands and compact replies.
+
 On Windows, use `Get-Command agent-browser` to find the launcher on PATH. Use its
 Python interpreter to run `python -m pip show agent-browser` and check the install location.
 
@@ -110,6 +115,10 @@ Limits are 1-100 pages (default 10), 1-10000 rows (paginated/export default 1000
 `table` default 100, reporting `more_rows: true` when clipped), and `--max-cell-chars` (20-2000;
 default 250 inline, 2000 for `--export`). Inline `table` also supports `--offset N` (0-based row
 skip) and `--find TEXT` (case-insensitive substring match across cells).
+Search, keys, duplicate detection and page comparisons use the full normalized cells
+before column selection and display clipping. When the output shortens any cells,
+`cells_clipped` gives their count in the reply and JSON export. `complete` describes
+row coverage. A cell that exceeds the extraction budget stops the read with `byte_limit`.
 A plain `table` read also observes the byte limit and command deadline.
 If one cuts the read short, the response includes `truncated: true` and `stop_reason`.
 Repeat `--key` for a composite row identity. Pagination deduplicates identical rows when no key is supplied.
@@ -316,7 +325,9 @@ Later commands cannot replace that artifact; `last_output.json` remains availabl
 `effect` and per-command console/page/network/HTTP error counts describe observations,
 not business success. Repeat `--expect` for AND checks under one action deadline:
 `text:Saved`, `gone:e12`, `url:changed`, `response:POST **/api/items:2xx`.
-Checks are installed before the action. Recipes and wait use their own conditions.
+Checks are installed before the action. Text, URL and response checks follow the target
+and its reported popup even with `--tab`. Switching tabs cannot redirect those checks.
+Recipes and wait use their own conditions.
 Additional checks inspect the resulting state without repeating the action:
 
 | Check | Success condition |
@@ -337,6 +348,8 @@ Download verification uses Chromium's page-scoped completion events; popup downl
 need a separate check on that tab. Filename globs are case-sensitive. It never blocks
 on saving a pending download. Persistence verification keeps the pre-reload success
 signals and waits for the freshly loaded value under the same deadline.
+The verification reload honors `--no-snapshot` and `--max-bytes`. With `--no-snapshot`,
+the reload sets `refs_valid: false`. Take a fresh snapshot before acting by ref.
 Persistence verification reloads only a main document confirmed to have loaded by
 GET or HEAD. A POST document, or an unknown document method, returns
 `verification_unavailable` after the original action; inspect its receipt. It never
@@ -353,7 +366,9 @@ Wait observation/capture errors finish the receipt and remove the pending operat
 
 Inspect `state --command ID` or `journal --command ID` after a failed check/interruption.
 Receipts distinguish completed, failed, unknown and needs_human; until its command finishes a receipt is
-`running` or `pending`, and a daemon restart turns those into `unknown`. `executed` means attempted, not
+`running` or `pending`, and a daemon restart turns those into `unknown`. If a client stops polling,
+the daemon expires its pending checks at their deadline. An attempted action becomes `unknown`
+and an unexecuted wait becomes `failed`. `executed` means attempted, not
 business success. Interrupted writes are never automatically replayed. A `needs_human` receipt
 is final: the handoff row (`state --handoff ID`) carries the open human action, and the reply
 still says `pending: true, status: needs_human`. A handoff ID that another session owns or
