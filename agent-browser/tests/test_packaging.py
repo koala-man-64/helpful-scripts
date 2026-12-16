@@ -21,6 +21,11 @@ def _line(text: str) -> tuple[int, int]:
     return int(major), int(minor)
 
 
+def test_package_and_cli_advertise_the_same_release() -> None:
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{common.TOOL_VERSION}"' in pyproject.splitlines()
+
+
 def test_pyproject_installs_exactly_the_documented_range() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert f'"{common.PLAYWRIGHT_REQUIREMENT}"' in pyproject

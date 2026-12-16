@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from agent_browser_core import actions as core_actions, common as core_common
-from conftest import FakeElement
+from conftest import FakeElement, FakePage
 
 
 def _input(page: Any, ref: str = "f1e3", *, value: str = "", kind: str = "text") -> Any:
@@ -159,7 +159,61 @@ def test_count_expectation_uses_exact_frame_aggregate_after_action(make_daemon, 
     assert result["expectations"] == [{"kind": "count", "passed": True}]
 
 
-def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_daemon, outer_text: str) -> None:
+def test_popup_checks_stay_with_the_reported_child_across_polls(make_daemon, outer_text):
+    daemon, ctx, opener = make_daemon(snapshot_text=outer_text)
+    unrelated = FakePage(ctx, url="http://x/unrelated")
+    unrelated.main_frame.body_text = "Saved"
+    ctx.emit("page", unrelated)
+    popup = FakePage(ctx, url=opener.url)
+    popup.opener = lambda: opener
+    opener.elements["e4"].click_side_effect = lambda: ctx.emit("page", popup)
+    result = daemon.dispatch("click", {"target": "e4", "tab": "t1",
+                                       "expect": ["text:Saved", "url:changed", "response:POST **/save:2xx"]}, 30)
+    assert daemon.current is unrelated and result["new_tab"]["id"] == "t3"
+    assert not any(check["passed"] for check in result["expectations"])
+
+    daemon._record_response(unrelated, "POST", "http://x/save", 200)
+    poll = {"command_id": result["command_id"]}
+    assert not any(check["passed"] for check in daemon.dispatch("poll", poll, 2)["expectations"])
+    popup.main_frame.body_text = "Saved"
+    popup.url = "http://x/confirmation"
+    daemon._record_response(popup, "POST", "http://x/save", 200)
+    assert daemon.dispatch("poll", poll, 2)["pending"] is False
+    assert opener.elements["e4"].calls == [("click", "left")]
+
+
+@pytest.mark.parametrize("wrong_opener", [True, False])
+def test_unrelated_or_closed_popup_cannot_supply_confirmation(make_daemon, outer_text, wrong_opener):
+    daemon, ctx, opener = make_daemon(snapshot_text=outer_text)
+    other = FakePage(ctx)
+    ctx.emit("page", other)
+    popup = FakePage(ctx)
+    popup.opener = lambda: other if wrong_opener else opener
+    if wrong_opener:
+        popup.main_frame.body_text = "Saved"
+    opener.elements["e4"].click_side_effect = lambda: ctx.emit("page", popup)
+    result = daemon.dispatch("click", {"target": "e4", "tab": "t1", "expect": ["text:Saved"]}, 30)
+    assert result["pending"]
+    popup.close()
+    other.main_frame.body_text = "Saved"
+    assert daemon.dispatch("poll", {"command_id": result["command_id"]}, 2)["pending"]
+
+
+def test_pending_commit_returns_capture_paths_on_completion(make_daemon, outer_text):
+    daemon, _, page = make_daemon(snapshot_text=outer_text)
+    result = daemon.dispatch("commit", {"operation": "click", "target": "e4", "expect": ["text:Saved"]}, 30)
+    poll = {"command_id": result["command_id"]}
+    assert len(result["screenshots"]) == 2
+    assert daemon.dispatch("poll", poll, 2)["pending"]
+    page.main_frame.body_text = "Saved"
+    done = daemon.dispatch("poll", poll, 2)
+    outcome = json.loads(daemon.journal.rows("manual", result["command_id"])[0]["outcome"])
+    assert not done["pending"]
+    assert done["screenshots"] == result["screenshots"] == outcome["screenshots"]
+
+
+@pytest.mark.parametrize("brief", [False, True])
+def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_daemon, outer_text: str, brief) -> None:
     daemon, _ctx, page = make_daemon(snapshot_text=outer_text)
     _main_navigation(page, "GET", page.url)
     field = _input(page)
@@ -184,7 +238,7 @@ def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_d
 
     button.click_side_effect = save_without_confirmation
     pending = daemon.dispatch(
-        "click", {"target": "e4", "expect": ["text:Saved", "persisted:#memo=server value"]}, 5.0,
+        "click", {"target": "e4", "expect": ["text:Saved", "persisted:#memo=server value"], "no_snapshot": brief}, 5.0,
     )
 
     assert pending["pending"] is True
@@ -203,7 +257,7 @@ def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_d
     assert button.calls == [("click", "left")]
     assert completed["command_id"] == pending["command_id"]
     assert completed["executed"] is True
-    assert completed.get("refs_valid", True) is True
+    assert completed.get("refs_valid", True) is not brief
     assert completed["navigated"] is True
     assert all(item["passed"] for item in completed["expectations"] if item["kind"] != "persisted")
 
@@ -213,7 +267,10 @@ def test_persisted_waits_for_success_then_reloads_once_and_refreshes_refs(make_d
     assert done["command_id"] == pending["command_id"]
     assert reloads == [1]
     assert button.calls == [("click", "left")]
-    assert done.get("refs_valid", True) is True
+    assert done.get("refs_valid", True) is not brief
+    for reply in (completed, done):
+        assert ("snapshot" in reply) is not brief
+        assert set(reply["untrusted"]) == set(reply).intersection(core_common.UNTRUSTED_KEYS)
     assert "target_line" not in done and "changes" not in done and "value_after" not in done
     assert all(item["passed"] for item in done["expectations"])
 
@@ -307,6 +364,32 @@ def test_download_expectation_preflight_failure_detaches_watcher(make_daemon, ou
 
     assert cdp.detached is True
     assert page.elements["e4"].calls == []
+
+
+def test_abandoned_checks_expire_even_without_retention_or_polling(make_daemon, outer_text, fake_clock):
+    daemon, _, page = make_daemon(snapshot_text=outer_text)
+    pending, cdp = _pending_download(daemon, page)
+    click = pending["command_id"]
+    wait = daemon.dispatch("wait", {"_cooperative": True, "seconds": 10, "_session_id": "other"}, 5)["command_id"]
+    daemon.maintain()
+    assert not cdp.detached and set(daemon.jobs) == {click, wait}
+    fake_clock.value += 6
+    daemon.maintain()
+    assert cdp.detached and not daemon.jobs
+    for owner, command_id, status, executed in (("manual", click, "unknown", True), ("other", wait, "failed", False)):
+        row = daemon.journal.rows(owner, command_id)[0]
+        outcome = json.loads(row["outcome"])
+        assert row["status"] == status and outcome["pending"] is False
+        assert outcome["executed"] is executed
+        with pytest.raises(RuntimeError) as late:
+            daemon.dispatch("poll", {"command_id": command_id, "_session_id": owner}, 2)
+        assert late.value.error_class == core_common.ERR_TIMEOUT
+        assert late.value.details["command_id"] == command_id and late.value.details["executed"] is executed
+        assert late.value.hint == core_common._hint("inspect_receipt" if executed else "wait_timeout", daemon.profile)
+    with pytest.raises(ValueError) as foreign:
+        daemon.dispatch("poll", {"command_id": click, "_session_id": "other"}, 2)
+    assert foreign.value.error_class == core_common.ERR_NOT_FOUND
+    assert page.elements["e4"].calls == [("click", "left")]
 
 
 def test_pending_download_watch_detaches_when_journal_is_cleared(make_daemon, outer_text: str) -> None:

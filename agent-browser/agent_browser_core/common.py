@@ -63,7 +63,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 TOOL_NAME = "agent-browser"
 
 
-TOOL_VERSION = "0.2.0"
+TOOL_VERSION = "0.3.0"
 
 
 CONTRACT_VERSION = 2

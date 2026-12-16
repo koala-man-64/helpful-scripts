@@ -45,7 +45,7 @@ class _Locator:
         if script == tables.CELL_TEXT_JS:
             if self.page is not None:
                 self.page.cell_text_reads += 1
-            return self.text[:2000]
+            return self.text
         if script == tables.HEADER_TEXT_JS:
             return self.text[:500]
         if script == tables.TABLE_TEXT_JS:
@@ -268,6 +268,38 @@ def _pages() -> list[dict[str, Any]]:
 def _args(**values: Any) -> dict[str, Any]:
     return {"target": "#grid", "_command_id": "a" * 32,
             "_deadline": common._now() + 10, **values}
+
+
+@pytest.mark.parametrize("cap", [20, 250, 2000])
+def test_table_display_cap_does_not_change_keys_or_search(tmp_path, cap):
+    prefix = "x" * cap
+    pages = [{"columns": ["Path", "Team"], "rows": [[prefix + suffix, "A"] for suffix in ("North", "South")]}]
+    args = _args(keys=["Path"], max_cell_chars=cap, export_format="json")
+    result = tables.extract_table(_Engine(tmp_path, pages), args, 10)
+    assert result["complete"] and result["row_count"] == 2 and not result["duplicate_rows"]
+    saved = json.loads(Path(result["export_file"]).read_text(encoding="utf-8"))
+    assert len(saved["rows"]) == 2 and saved["rows"][0]["cells"][0] == prefix + "..."
+    assert saved["cells_clipped"] == result["cells_clipped"] == 2
+    found = tables.extract_table(_Engine(tmp_path, pages), _args(max_cell_chars=cap, find="south", columns=["Team"]), 10)
+    assert found["row_count"] == 1 and found["rows"][0]["ref"] == "f2e2"
+    assert found["rows"][0]["cells"] == ["A"] and "cells_clipped" not in found
+
+
+def test_long_cells_preserve_page_identity_and_key_conflicts(tmp_path):
+    prefix = "x" * 250
+    pages = [{"columns": ["ID", "Path"], "rows": [["1", prefix + suffix]], "next": suffix == "North"}
+             for suffix in ("North", "South")]
+    result = tables.extract_table(_Engine(tmp_path, pages), _args(next="#next"), 10)
+    assert result["complete"] and result["row_count"] == 2 and result["loop_count"] == 0
+    conflict = tables.extract_table(_Engine(tmp_path, pages), _args(next="#next", keys=["ID"]), 10)
+    assert not conflict["complete"] and conflict["stop_reason"] == "key_conflict"
+
+
+def test_long_key_over_budget_reports_partial_instead_of_comparing_prefixes(tmp_path, monkeypatch):
+    monkeypatch.setattr(tables, "MAX_TABLE_BYTES", 100)
+    pages = [{"columns": ["Path"], "rows": [["x" * 150]]}]
+    result = tables.extract_table(_Engine(tmp_path, pages), _args(max_cell_chars=20, keys=["Path"]), 10)
+    assert not result["complete"] and result["stop_reason"] == "byte_limit" and not result["rows"]
 
 
 def test_default_table_response_keeps_legacy_refs_and_shape(tmp_path: Path) -> None:

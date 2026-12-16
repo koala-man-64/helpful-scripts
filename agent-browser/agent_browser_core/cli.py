@@ -520,7 +520,10 @@ _TIMEOUT_HELP = (f"seconds, 0-{core_common.MAX_TIMEOUT:g}. Defaults: {core_commo
 def _build_parser() -> argparse.ArgumentParser:
     parser = JsonArgumentParser(prog=core_common.TOOL_NAME, description="Drive a real, visible Edge/Chrome window; JSON in and out, refs from snapshots.",
                                      epilog=_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", action="version", version=f"{core_common.TOOL_NAME} {core_common.TOOL_VERSION}")
+    parser.add_argument("--version", action="version", version=(
+        f"{core_common.TOOL_NAME} {core_common.TOOL_VERSION} "
+        f"(contract {core_common.CONTRACT_VERSION}, protocol {core_common.PROTOCOL_VERSION})"
+    ))
     parser.add_argument("--profile", metavar="NAME", default=None, help="browser profile (cookies persist per profile; default: 'default')")
     parser.add_argument("--tab", metavar="TAB", default=None, help="target a specific tab by id (t1, t2) or 1-based index without switching the active tab")
     parser.add_argument("--timeout", type=float, metavar="SECONDS", default=None, help=_TIMEOUT_HELP)

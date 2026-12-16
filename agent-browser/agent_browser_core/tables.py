@@ -30,7 +30,8 @@ MAX_TABLE_BYTES = 16 * 1024 * 1024
 PAGE_NAV_STABILITY_SECONDS = 0.5
 NEXT_DISABLED_JS = "el => el.matches(':disabled') || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'"
 ARIA_BUSY_JS = "elements => elements.some(el => el.closest('[aria-busy=true]'))"
-CELL_TEXT_JS = "el => String(el.innerText || '').slice(0, 2000)"
+# A display prefix cannot identify a row. Reject cells too large to compare before transferring them.
+CELL_TEXT_JS = f"el => {{ const text = el.innerText || ''; return text.length <= {MAX_TABLE_BYTES} ? text : null; }}"
 HEADER_TEXT_JS = "el => String(el.innerText || '').slice(0, 500)"
 TABLE_TEXT_JS = "el => String(el.innerText || '').slice(0, 100000)"
 _REF_TARGET_KEYS = frozenset({"ref"})
@@ -40,6 +41,25 @@ _COMMAND_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 class _DeadlineExceeded(Exception):
     """Internal signal: a bounded page read could not finish within its command budget."""
+
+
+class _CellTooLarge(Exception):
+    """The browser refused a cell larger than the entire extraction budget."""
+
+
+def _format_cells(rows: list[dict[str, Any]], cap: int, indexes: list[int] | None = None) -> int:
+    """Apply projection and display bounds only after matching, deduplication and paging."""
+    clipped = 0
+    for row in rows:
+        cells = row["cells"]
+        if indexes is not None:
+            cells = [cells[i] for i in indexes]
+            row["cells"] = cells
+        for i, text in enumerate(cells):
+            if len(text) > cap:
+                cells[i] = text[:cap] + "..."
+                clipped += 1
+    return clipped
 
 
 def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -120,7 +140,6 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
             page_headers, raw_rows, more_rows, byte_limited, deadline_hit, headers_complete = _read_page(
                 engine, page, table, keep_refs=not paginating,
                 row_limit=read_limit, deadline=float(deadline), row_budget=page_row_budget,
-                cell_chars=cell_chars,
             )
         except _DeadlineExceeded:
             stop_reason, complete, truncated = "deadline", False, True
@@ -164,29 +183,21 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
             break
 
         rows_scanned += len(raw_rows)
-        fingerprint = _page_fingerprint(raw_rows)
-        if paginating and fingerprint in page_signatures:
-            loop_count += 1
-            duplicate_rows += len(raw_rows)
-            stop_reason, complete, truncated = "page_loop", False, True
-            break
-        page_signatures.add(fingerprint)
+        if paginating:
+            fingerprint = _page_fingerprint(raw_rows)
+            if fingerprint in page_signatures:
+                loop_count += 1
+                duplicate_rows += len(raw_rows)
+                stop_reason, complete, truncated = "page_loop", False, True
+                break
+            page_signatures.add(fingerprint)
 
-        should_deduplicate = paginating or key_indexes is not None
-        if should_deduplicate:
-            conflict, added, duplicates, output_bytes, byte_limited_output, row_limited = _append_page_rows(
-                raw_rows, page_headers, selected_indexes, key_indexes, rows, seen_keys,
-                max_rows=collect_cap, keep_refs=not paginating,
-                byte_budget=MAX_TABLE_BYTES, current_bytes=output_bytes,
-            )
-            duplicate_rows += duplicates
-        else:
-            conflict, added, output_bytes, byte_limited_output, row_limited = _project_page_rows(
-                raw_rows, selected_indexes, rows, max_rows=collect_cap,
-                keep_refs=not paginating, byte_budget=MAX_TABLE_BYTES,
-                current_bytes=output_bytes,
-            )
-            duplicates = 0
+        conflict, added, duplicates, output_bytes, byte_limited_output, row_limited = _append_page_rows(
+            raw_rows, key_indexes, rows, seen_keys if deduplicate_rows else None,
+            max_rows=collect_cap, keep_refs=not paginating,
+            byte_budget=MAX_TABLE_BYTES, current_bytes=output_bytes,
+        )
+        duplicate_rows += duplicates
 
         if conflict:
             key_conflict_count += 1
@@ -278,6 +289,7 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
             if stop_reason in (None, "single_page"):
                 stop_reason = "row_limit"
         rows = sliced
+    clipped = _format_cells(rows, cell_chars, selected_indexes)
     result: dict[str, Any] = {
         "columns": output_columns,
         "rows": rows,
@@ -294,6 +306,8 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
         "truncated": truncated,
         "stop_reason": stop_reason,
     }
+    if clipped:
+        result["cells_clipped"] = clipped
     if truncated and stop_reason == "row_limit" and not values["export_format"]:
         result["more_rows"] = True
     if not paginating:
@@ -312,6 +326,8 @@ def extract_table(engine: Any, args: dict[str, Any], timeout: float) -> dict[str
             "truncated": truncated,
             "stop_reason": stop_reason,
         }
+        if clipped:
+            export_doc["cells_clipped"] = clipped
         result["export_file"] = _write_export(engine, args, export_doc, values["export_format"])
     return result
 
@@ -421,7 +437,6 @@ def _extract_compat_page(engine: Any, args: dict[str, Any], timeout: float, *, c
         raise common._tag(ValueError("Invalid table command deadline."), common.ERR_VALIDATION)
     headers, rows, more, byte_limited, deadline_hit, headers_complete = _read_page(
         engine, page, table, keep_refs=True, row_limit=DEFAULT_INLINE_ROWS, deadline=float(deadline),
-        cell_chars=cell_chars,
     )
     _remember_row_refs(engine, page, rows)
     result = {
@@ -431,6 +446,9 @@ def _extract_compat_page(engine: Any, args: dict[str, Any], timeout: float, *, c
         "tab_id": engine._tab_id(page),
         "untrusted": ["columns", "rows"],
     }
+    clipped = _format_cells(rows, cell_chars)
+    if clipped:
+        result["cells_clipped"] = clipped
     stop_reason = (
         "deadline" if deadline_hit or not headers_complete else
         "byte_limit" if byte_limited else
@@ -447,7 +465,6 @@ def _extract_compat_page(engine: Any, args: dict[str, Any], timeout: float, *, c
 def _read_page(engine: Any, page: Any, table: Any, *, keep_refs: bool, row_limit: int | None,
                deadline: float,
                row_budget: Callable[[list[str], list[str]], bool] | None = None,
-               cell_chars: int = DEFAULT_CELL_CHARS,
                ) -> tuple[list[str], list[dict[str, Any]], bool, bool, bool, bool]:
     headers: list[str] = []
     headers_complete = True
@@ -496,7 +513,10 @@ def _read_page(engine: Any, page: Any, table: Any, *, keep_refs: bool, row_limit
         row_bytes = 2
         for cell_index, cell in enumerate(cell_locs):
             try:
-                text = common.sanitize_text(_locator_text(cell, CELL_TEXT_JS, deadline), cell_chars)
+                text = common.strip_invisible(_locator_text(cell, CELL_TEXT_JS, deadline))
+            except _CellTooLarge:
+                byte_limited = True
+                break
             except _DeadlineExceeded:
                 deadline_hit = True
                 break
@@ -602,11 +622,14 @@ def _locator_text(locator: Any, script: str, deadline: float | None) -> str:
     if deadline is not None and remaining <= 0:
         raise _DeadlineExceeded
     try:
-        return str(locator.evaluate(script, timeout=remaining) or "")
+        value = locator.evaluate(script, timeout=remaining)
     except Exception as exc:  # noqa: BLE001 - convert only expiry; preserve real locator errors
         if _deadline_timeout(exc, deadline):
             raise _DeadlineExceeded from exc
         raise
+    if script == CELL_TEXT_JS and value is None:
+        raise _CellTooLarge
+    return str(value or "")
 
 
 def _remaining_ms(deadline: float | None) -> int | None:
@@ -670,17 +693,14 @@ def _key_for(cells: tuple[str, ...], key_indexes: list[int] | None) -> tuple[str
     return tuple(cells[index] for index in key_indexes)
 
 
-def _append_page_rows(raw_rows: list[dict[str, Any]], headers: list[str], selected_indexes: list[int],
-                      key_indexes: list[int] | None, rows: list[dict[str, Any]],
-                      seen_keys: dict[tuple[str, ...], tuple[str, ...]], *, max_rows: int,
+def _append_page_rows(raw_rows: list[dict[str, Any]], key_indexes: list[int] | None, rows: list[dict[str, Any]],
+                      seen_keys: dict[tuple[str, ...], tuple[str, ...]] | None, *, max_rows: int,
                       keep_refs: bool, byte_budget: int, current_bytes: int) -> tuple[bool, int, int, int, bool, bool]:
     added = duplicates = 0
     for raw in raw_rows:
         cells = tuple(raw["cells"])
-        if len(cells) != len(headers):
-            return True, added, duplicates, current_bytes, False, False
         key = _key_for(cells, key_indexes)
-        previous = seen_keys.get(key)
+        previous = seen_keys.get(key) if seen_keys is not None else None
         if previous is not None:
             if previous != cells:
                 return True, added, duplicates, current_bytes, False, False
@@ -688,36 +708,18 @@ def _append_page_rows(raw_rows: list[dict[str, Any]], headers: list[str], select
             continue
         if len(rows) >= max_rows:
             return False, added, duplicates, current_bytes, False, True
-        item = {"cells": [raw["cells"][index] for index in selected_indexes]}
+        item = {"cells": raw["cells"]}
         if keep_refs:
             item["ref"] = raw.get("ref")
         size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         if current_bytes + size > byte_budget:
             return False, added, duplicates, current_bytes, True, False
-        seen_keys[key] = cells
+        if seen_keys is not None:
+            seen_keys[key] = cells
         rows.append(item)
         current_bytes += size
         added += 1
     return False, added, duplicates, current_bytes, False, False
-
-
-def _project_page_rows(raw_rows: list[dict[str, Any]], selected_indexes: list[int], rows: list[dict[str, Any]], *,
-                       max_rows: int, keep_refs: bool, byte_budget: int,
-                       current_bytes: int) -> tuple[bool, int, int, bool, bool]:
-    added = 0
-    for raw in raw_rows:
-        if len(rows) >= max_rows:
-            return False, added, current_bytes, False, True
-        item = {"cells": [raw["cells"][index] for index in selected_indexes]}
-        if keep_refs:
-            item["ref"] = raw.get("ref")
-        size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if current_bytes + size > byte_budget:
-            return False, added, current_bytes, True, False
-        rows.append(item)
-        current_bytes += size
-        added += 1
-    return False, added, current_bytes, False, False
 
 
 def _page_fingerprint(raw_rows: list[dict[str, Any]]) -> str:

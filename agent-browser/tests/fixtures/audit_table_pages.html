@@ -33,7 +33,11 @@
       { columns: ["ID", "Name"], rows: [["2", "B"]] },
       { columns: ["ID", "Name"], rows: [["1", "A"]] }
     ];
-    const pages = mode === "drift" ? drift : mode === "loop" ? loop : normal;
+    const longPaths = [{
+      columns: ["Path", "Team"],
+      rows: ["North", "South"].map(suffix => ["x".repeat(2000) + suffix, "A"])
+    }];
+    const pages = mode === "long" ? longPaths : mode === "drift" ? drift : mode === "loop" ? loop : normal;
     let pageIndex = 0;
     const headers = document.querySelector("#headers");
     const rows = document.querySelector("#rows");

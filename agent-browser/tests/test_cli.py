@@ -32,7 +32,10 @@ def test_version_prints_tool_and_version_and_exits_zero(capsys: pytest.CaptureFi
     with pytest.raises(SystemExit) as exc:
         core_cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == f"{core_common.TOOL_NAME} {core_common.TOOL_VERSION}"
+    assert capsys.readouterr().out.strip() == (
+        f"{core_common.TOOL_NAME} {core_common.TOOL_VERSION} "
+        f"(contract {core_common.CONTRACT_VERSION}, protocol {core_common.PROTOCOL_VERSION})"
+    )
 
 def test_unknown_verb_is_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
     assert core_cli.main(["frobnicate"]) == 2

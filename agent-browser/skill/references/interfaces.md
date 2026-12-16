@@ -86,6 +86,8 @@ Expectations accept `text:...`, `gone:e12`, `url:changed`, `response:METHOD URL_
 and `persisted:#priority=High` (exact value after one reload of a confirmed GET/HEAD document;
 requires a 2xx response or new success message). `text:` requires a new occurrence beyond the
 pre-action baseline (`wait --text` accepts already-shown text). Repeat `--expect` for AND checks.
+Text, URL and response checks stay with the target tab and its reported popup.
+After a persistence reload with `--no-snapshot`, refresh refs before the next action.
 
 `wait --gone TARGET` holds until nothing matching the ref/selector is visible; `--text-gone TEXT`
 until no frame shows the text. `gone_seen: false` means the target was never visible during the wait.
@@ -108,6 +110,8 @@ The Python bridge (`save_response=True`, used by `servicenow-client`) saves byte
 Use `--offset N`, `--find TEXT`, `--column HEADER`, `--max-rows N` (1–10,000), `--key HEADER`,
 `--next SELECTOR` (`--max-pages 1–100`, default 10, requires `act`), and `--export json|csv`.
 Paginated rows have no actionable refs; inspect `complete`, `truncated`, and `stop_reason`.
+Search and keys use full cells before column selection. `cells_clipped` counts shortened output cells,
+including in a complete set of rows.
 
 Receipts retain bounded, redacted `diagnostics` (console/page errors, request timings without queries/secrets);
 replies omit `diagnostics` when 0 events occurred. `--trace` opts into a sanitized timing trace ZIP
